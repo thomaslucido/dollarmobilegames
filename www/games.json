@@ -130,5 +130,15 @@
     "added": "2026-11-23",
     "accent": "#cfa24a",
     "status": "built"
+  },
+  {
+    "slug": "billowby",
+    "name": "Billowby",
+    "tagline": "Pump the balloons. Build the town. Spend it or sink.",
+    "genre": "balloon-lift idle builder",
+    "bundleId": "com.thomaslucido.billowby",
+    "added": "2026-11-28",
+    "accent": "#8c4a7d",
+    "status": "built"
   }
 ]

@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f1e6cb"/>
+      <stop offset="1" stop-color="#e3d1a8"/>
+    </linearGradient>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="1"/>
+      <stop offset="0.75" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="skyMask"><rect width="512" height="512" fill="url(#fade)"/></mask>
+    <pattern id="skyLines" width="512" height="11" patternUnits="userSpaceOnUse">
+      <rect y="4" width="512" height="2.2" fill="#3a281c"/>
+    </pattern>
+    <pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(38)">
+      <rect width="2.6" height="9" fill="#3a281c"/>
+    </pattern>
+    <pattern id="cross" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(-38)">
+      <rect width="2.6" height="9" fill="#3a281c"/>
+    </pattern>
+    <clipPath id="envClip"><path d="M256 30C356 30 410 100 406 170C402 234 334 270 292 300L220 300C178 270 110 234 106 170C102 100 156 30 256 30Z"/></clipPath>
+  </defs>
+
+  <!-- parchment page, engraved sky lines fading downward -->
+  <rect width="512" height="512" fill="url(#page)"/>
+  <rect width="512" height="512" fill="url(#skyLines)" opacity=".2" mask="url(#skyMask)"/>
+  <circle cx="64" cy="420" r="10" fill="#d4bb8a" opacity=".35"/>
+  <circle cx="452" cy="84" r="7" fill="#d4bb8a" opacity=".35"/>
+
+  <!-- distant engraved cloud, left -->
+  <path d="M34 262Q40 238 66 242Q76 222 100 232Q120 222 130 244Q152 246 148 266Z" fill="#f4ebd4" stroke="#3a281c" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M48 262Q90 252 140 262" fill="none" stroke="#3a281c" stroke-width="2.5" opacity=".6"/>
+
+  <!-- ropes from the envelope neck to the deck -->
+  <g stroke="#3a281c" stroke-width="4" stroke-linecap="round" fill="none">
+    <path d="M226 310L150 384"/>
+    <path d="M286 310L362 384"/>
+    <path d="M244 312L222 384"/>
+    <path d="M268 312L290 384"/>
+  </g>
+
+  <!-- the gasbag envelope: parchment, mauve hand-tinted gores, hatched shade -->
+  <path d="M256 30C356 30 410 100 406 170C402 234 334 270 292 300L220 300C178 270 110 234 106 170C102 100 156 30 256 30Z" fill="#f6edd6"/>
+  <g clip-path="url(#envClip)">
+    <g fill="#8c4a7d" opacity=".88"><path d="M256 30Q150.0 38 150.0 170Q150.0 252 231.6 300L224.3 300Q118.0 252 118.0 170Q118.0 38 256 30Z"/><path d="M256 30Q256.0 38 256.0 170Q256.0 252 256.0 300L242.7 300Q198.0 252 198.0 170Q198.0 38 256 30Z"/><path d="M256 30Q362.0 38 362.0 170Q362.0 252 280.4 300L269.3 300Q314.0 252 314.0 170Q314.0 38 256 30Z"/><path d="M256 30Q406.0 38 406.0 170Q406.0 252 290.5 300L287.7 300Q394.0 252 394.0 170Q394.0 38 256 30Z"/></g>
+    <ellipse cx="330" cy="210" rx="150" ry="150" fill="url(#hatch)" opacity=".38"/>
+    <ellipse cx="350" cy="250" rx="110" ry="100" fill="url(#cross)" opacity=".3"/>
+    <g fill="none" stroke="#3a281c" stroke-width="3"><path d="M256 30Q118.0 38 118.0 170Q118.0 252 224.3 300"/><path d="M256 30Q150.0 38 150.0 170Q150.0 252 231.6 300"/><path d="M256 30Q198.0 38 198.0 170Q198.0 252 242.7 300"/><path d="M256 30Q256.0 38 256.0 170Q256.0 252 256.0 300"/><path d="M256 30Q314.0 38 314.0 170Q314.0 252 269.3 300"/><path d="M256 30Q362.0 38 362.0 170Q362.0 252 280.4 300"/><path d="M256 30Q394.0 38 394.0 170Q394.0 252 287.7 300"/></g>
+    <g fill="none" stroke="#3a281c" stroke-width="2.6" opacity=".75">
+      <path d="M150 92Q256 120 362 92"/>
+      <path d="M118 138Q256 172 394 138"/>
+    </g>
+    <path d="M168 84Q190 60 226 52" fill="none" stroke="#fbf5e6" stroke-width="9" stroke-linecap="round" opacity=".85"/>
+  </g>
+  <path d="M256 30C356 30 410 100 406 170C402 234 334 270 292 300L220 300C178 270 110 234 106 170C102 100 156 30 256 30Z" fill="none" stroke="#3a281c" stroke-width="6" stroke-linejoin="round"/>
+  <!-- valve collar -->
+  <rect x="222" y="298" width="68" height="16" rx="5" fill="#d49a3a" stroke="#3a281c" stroke-width="5"/>
+
+  <!-- left cottage: half-timbered, verdigris roof, chimney smoke -->
+  <g stroke="#3a281c" stroke-width="4.5" stroke-linejoin="round">
+    <path d="M172 330Q162 312 176 300Q172 284 188 282" fill="none" stroke-width="3.5" stroke-linecap="round" opacity=".7"/>
+    <rect x="166" y="334" width="20" height="26" fill="#c25b4a"/>
+    <rect x="152" y="350" width="74" height="40" fill="#f4ebd4"/>
+    <path d="M146 352L189 316L232 352Z" fill="#5d9583"/>
+    <path d="M152 362H226M176 352V390M202 352V390" fill="none" stroke-width="3"/>
+    <rect x="183" y="370" width="14" height="20" fill="#3a281c" stroke="none"/>
+  </g>
+
+  <!-- counting house with domed roof and coin -->
+  <g stroke="#3a281c" stroke-width="4.5" stroke-linejoin="round">
+    <rect x="246" y="344" width="72" height="46" fill="#f4ebd4"/>
+    <path d="M242 346Q282 300 322 346Z" fill="#d49a3a"/>
+    <circle cx="282" cy="368" r="12" fill="#d49a3a"/>
+    <path d="M278 368H286" stroke-width="3"/>
+  </g>
+
+  <!-- wooden deck with railing, hatched underside -->
+  <g stroke="#3a281c" stroke-width="5" stroke-linejoin="round">
+    <path d="M126 390H386L374 412H138Z" fill="#c99a5c"/>
+    <path d="M138 412H374L360 424H152Z" fill="url(#cross)"/>
+    <path d="M138 412H374L360 424H152Z" fill="none"/>
+    <path d="M334 390V372M354 390V372M374 390V372M330 372H380" fill="none" stroke-width="3.5"/>
+    <path d="M180 398H236M260 404H330" fill="none" stroke-width="2.5" opacity=".7"/>
+  </g>
+
+  <!-- coins tossed overboard as ballast -->
+  <g fill="#d49a3a" stroke="#3a281c" stroke-width="3.5">
+    <circle cx="326" cy="446" r="8"/>
+    <circle cx="350" cy="466" r="7"/>
+    <circle cx="334" cy="486" r="6"/>
+  </g>
+
+  <!-- the fog bank below: engraved billows, cross-hatched -->
+  <path d="M-10 512V470Q20 440 58 452Q80 424 116 440Q146 420 172 446Q196 436 206 460Q230 456 236 476Q240 494 220 512Z" fill="#efe4c8" stroke="#3a281c" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M-10 512V470Q20 440 58 452Q80 424 116 440Q146 420 172 446Q196 436 206 460Q230 456 236 476Q240 494 220 512Z" fill="url(#hatch)" opacity=".45"/>
+  <path d="M396 512Q392 478 420 474Q440 448 472 462Q496 452 522 470V512Z" fill="#efe4c8" stroke="#3a281c" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M396 512Q392 478 420 474Q440 448 472 462Q496 452 522 470V512Z" fill="url(#hatch)" opacity=".45"/>
+</svg>

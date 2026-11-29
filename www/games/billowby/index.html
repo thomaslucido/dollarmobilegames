@@ -1,0 +1,1351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Billowby</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#ead9b5;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
+    font-family:Baskerville,"Hoefler Text",Georgia,"Times New Roman",serif}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  const kit = GameKit.init({ slug: 'billowby', backColor: '#f6edd6' });
+  const cv = document.getElementById('c');
+
+  // ---------- palette and type: a hand-tinted copperplate engraving ----------
+  const C = {
+    ink: '#3a281c', parchA: '#f1e6cb', parchB: '#e3d1a8', fox: '#d4bb8a', mauve: '#8c4a7d', ochre: '#d49a3a',
+    verd: '#5d9583', madder: '#c25b4a', timber: '#c99a5c', light: '#f6edd6', fog: '#efe4c8'
+  };
+  // system fonts only (iOS ships Copperplate and Baskerville), serif fallbacks elsewhere
+  const CAPS = 'Copperplate, "Copperplate Gothic Light", Baskerville, "Times New Roman", serif';
+  const ITAL = 'Baskerville, "Hoefler Text", Georgia, serif';
+  const TAU = Math.PI * 2, D2R = Math.PI / 180;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const sgn = (v) => (v > 0 ? 1 : v < 0 ? -1 : 0);
+  const fmt = (n) => Math.floor(Math.max(0, n)).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  function seeded(s) { return function () { s |= 0; s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+  // ---------- safe areas ----------
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)';
+  document.body.appendChild(probe);
+  let safeTop = 0, safeBot = 0;
+  function readSafe() { const cs = getComputedStyle(probe); safeTop = parseFloat(cs.paddingTop) || 0; safeBot = parseFloat(cs.paddingBottom) || 0; }
+
+  // ---------- canvas + cached art ----------
+  let W = 390, H = 844, DPR = 1, ctx = null, bg = null, patA = null, patB = null;
+  let cloudsFar = [], cloudsNear = [], rainSpr = null;
+  function hatchPat(g, angle, gap) {
+    const t = document.createElement('canvas');
+    t.width = 8; t.height = Math.max(2, Math.round(gap * DPR));
+    const x = t.getContext('2d'); x.fillStyle = C.ink; x.fillRect(0, 0, 8, Math.max(1, Math.round(0.8 * DPR)));
+    const p = g.createPattern(t, 'repeat');
+    try { if (p.setTransform && window.DOMMatrix) p.setTransform(new DOMMatrix().rotateSelf(angle).scaleSelf(1 / DPR, 1 / DPR)); } catch (e) {}
+    return p;
+  }
+  function buildBg() {
+    bg = document.createElement('canvas'); bg.width = Math.round(W * DPR); bg.height = Math.round(H * DPR);
+    const g = bg.getContext('2d'); g.scale(DPR, DPR);
+    const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, C.parchA); gr.addColorStop(1, C.parchB);
+    g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    const r = seeded(11);
+    g.fillStyle = C.ink;
+    for (let i = 0; i < (W * H) / 700; i++) { g.globalAlpha = 0.02 + r() * 0.035; g.fillRect(r() * W, r() * H, 0.4 + r() * 1.6, 0.6); }
+    // foxing spots
+    g.fillStyle = C.fox; g.globalAlpha = 0.25;
+    for (let i = 0; i < 9; i++) {
+      const x = r() * W, y = r() * H, rr = 3 + r() * 11; g.beginPath();
+      for (let k = 0; k <= 14; k++) { const a = (k / 14) * TAU, q = rr * (0.75 + r() * 0.35); k ? g.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q) : g.moveTo(x + q, y); }
+      g.fill();
+    }
+    // engraved sky: 1 px every 6 px, fading out by 0.6 H
+    g.fillStyle = C.ink;
+    for (let y = 2; y < H * 0.6; y += 6) { g.globalAlpha = 0.18 * (1 - y / (H * 0.6)); g.fillRect(0, y, W, 1); }
+    g.globalAlpha = 1;
+  }
+  // a stippled engraved cloud, drawn once into its own canvas
+  function makeCloud(w, h, seed, dark) {
+    const r = seeded(seed), c = document.createElement('canvas');
+    c.width = Math.ceil((w + 8) * DPR); c.height = Math.ceil((h + 8) * DPR);
+    const g = c.getContext('2d'); g.scale(DPR, DPR); g.translate(4, 4);
+    const base = h * 0.92, circ = [], n = 5 + Math.floor(r() * 3);
+    for (let i = 0; i < n; i++) {
+      const k = i / (n - 1), cx = w * (0.14 + 0.72 * k) + (r() - 0.5) * w * 0.06;
+      const rad = h * (0.22 + 0.3 * Math.sin(Math.PI * (0.15 + 0.7 * k)) + r() * 0.08);
+      circ.push({ x: cx, y: base - rad * (0.55 + r() * 0.25), r: rad });
+    }
+    const inside = (x, y, pad) => y <= base && circ.some((q) => (x - q.x) ** 2 + (y - q.y) ** 2 < (q.r - (pad || 0)) ** 2);
+    g.fillStyle = C.light; g.globalAlpha = dark ? 0.6 : 0.55; g.beginPath();
+    circ.forEach((q) => { g.moveTo(q.x + q.r, q.y); g.arc(q.x, q.y, q.r, 0, TAU); }); g.fill();
+    g.save(); g.beginPath(); g.rect(-4, -4, w + 8, base + 4); g.clip();
+    g.fillStyle = C.light; g.beginPath(); circ.forEach((q) => { g.moveTo(q.x + q.r, q.y); g.arc(q.x, q.y, q.r, 0, TAU); }); g.globalAlpha = dark ? 0.75 : 0.5; g.fill();
+    g.restore();
+    g.fillStyle = C.ink;
+    const dots = w * h * (dark ? 0.5 : 0.16);
+    for (let i = 0; i < dots; i++) {
+      const x = r() * w, y = r() * h; if (!inside(x, y)) continue;
+      const shade = 0.12 + 0.6 * (y / h) ** 1.6 + 0.25 * (x / w);
+      if (r() > shade * (dark ? 1.25 : 0.9)) continue;
+      g.globalAlpha = 0.5 + r() * 0.4; g.fillRect(x, y, 0.9, 0.9);
+    }
+    if (dark) { // engraved horizontal shade lines in the lower half
+      g.save(); g.beginPath(); circ.forEach((q) => { g.moveTo(q.x + q.r, q.y); g.arc(q.x, q.y, q.r, 0, TAU); }); g.clip();
+      g.globalAlpha = 0.55; for (let y = h * 0.35; y < base; y += 2.4) g.fillRect(0, y, w, 0.7); g.restore();
+    }
+    // scalloped outline where a circle edge is not inside another
+    g.strokeStyle = C.ink; g.lineWidth = 1; g.globalAlpha = 0.75;
+    circ.forEach((q, qi) => {
+      let on = false; g.beginPath();
+      for (let k = 0; k <= 60; k++) {
+        const a = Math.PI + (k / 60) * Math.PI * 1.0 - 0.15, x = q.x + Math.cos(a) * q.r, y = q.y + Math.sin(a) * q.r;
+        const ok = y < base && !circ.some((o, oi) => oi !== qi && (x - o.x) ** 2 + (y - o.y) ** 2 < (o.r - 0.5) ** 2);
+        if (ok) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false;
+      }
+      g.stroke();
+    });
+    g.globalAlpha = 0.6; g.beginPath(); g.moveTo(w * 0.1, base); g.lineTo(w * 0.9, base); g.moveTo(w * 0.22, base + 3); g.lineTo(w * 0.7, base + 3); g.lineWidth = 0.8; g.stroke();
+    return { c, w: w + 8, h: h + 8 };
+  }
+  function buildArt() {
+    const g = cv.getContext('2d');
+    patA = hatchPat(g, 38, 3.5); patB = hatchPat(g, -38, 3.5);
+    buildBg();
+    const r = seeded(5);
+    cloudsFar = []; cloudsNear = [];
+    for (let i = 0; i < 5; i++) cloudsFar.push({ s: makeCloud(60 + r() * 50, 26 + r() * 14, 100 + i, false), x: r() * W, y: H * (0.14 + r() * 0.6), sp: 3 + r() * 3, a: 0.5 });
+    for (let i = 0; i < 3; i++) cloudsNear.push({ s: makeCloud(110 + r() * 60, 44 + r() * 18, 200 + i, false), x: r() * W, y: H * (0.16 + r() * 0.6), sp: 8 + r() * 5, a: 0.85 });
+    rainSpr = makeCloud(120, 46, 301, true);
+  }
+  ctx = kit.fitCanvas(cv, (s) => { W = s.w; H = s.h; DPR = s.dpr; readSafe(); buildArt(); });
+
+  // ---------- sound (WebAudio, silent until the first tap) ----------
+  let AC = null, noiseBuf = null, muted = false;
+  function unlockAudio() {
+    if (AC) return;
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { AC = null; }
+  }
+  function tone(f, dur, type, vol, f2, delay) {
+    if (!AC || muted) return;
+    try {
+      const t = AC.currentTime + (delay || 0), o = AC.createOscillator(), g = AC.createGain();
+      o.type = type || 'sine'; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.05, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  function noise(dur, vol, f1, f2, q, delay, attack) {
+    if (!AC || muted || !noiseBuf) return;
+    try {
+      const t = AC.currentTime + (delay || 0), s = AC.createBufferSource(), bq = AC.createBiquadFilter(), g = AC.createGain();
+      s.buffer = noiseBuf; bq.type = 'bandpass'; bq.Q.value = q || 1.2;
+      bq.frequency.setValueAtTime(f1, t); if (f2) bq.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      const at = attack || 0.01;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(bq).connect(g).connect(AC.destination); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+    } catch (e) {}
+  }
+  const sfx = {
+    pump: () => noise(0.09, 0.09, 700, 260, 0.9),
+    buy: () => { tone(1800, 0.04, 'triangle', 0.05); tone(2400, 0.03, 'triangle', 0.025, 0, 0.04); tone(150, 0.09, 'sine', 0.09, 90); },
+    toss: () => { for (let i = 0; i < 8; i++) tone(1900 - i * 140, 0.04, 'triangle', 0.035, 0, i * 0.05 + Math.random() * 0.02); },
+    gust: () => { noise(1.3, 0.05, 260, 1300, 0.7, 0, 0.55); noise(1.4, 0.04, 1300, 300, 0.7, 1.1, 0.2); },
+    patter: () => noise(0.025, 0.02, 3000 + Math.random() * 2000, 0, 2),
+    creak: () => tone(88, 0.32, 'sawtooth', 0.018, 96),
+    slide: () => { tone(70, 0.25, 'sine', 0.14, 40); noise(0.7, 0.04, 900, 200, 0.8, 0.12, 0.15); },
+    horn: () => tone(110, 0.7, 'sine', 0.06, 104),
+    tap: () => tone(620, 0.05, 'triangle', 0.03),
+    sink: () => { tone(220, 1.2, 'sine', 0.06, 70); noise(1.4, 0.05, 600, 150, 0.6, 0.1, 0.3); },
+    seal: () => { tone(330, 0.12, 'triangle', 0.05); tone(495, 0.18, 'triangle', 0.04, 0, 0.1); }
+  };
+
+  // ---------- the model ----------
+  const WT = { cottage: [3, 5, 8], bag: [1, 1.5, 2], pump: [2, 3, 4] };
+  const CAP = [9, 15, 24], INC = [1, 2.5, 5], PUMPR = [0.025, 0.04, 0.06], POP = [4, 10, 20];
+  const UPC = { cottage: [40, 120], bag: [50, 140], pump: [120, 260] };
+  const BASE = { cottage: [15, 1.35], bag: [20, 1.35], pump: [60, 1.5] };
+  const NAMES = { cottage: 'Cottage', bag: 'Gasbag', pump: 'Wind pump' };
+  // leak: 3%/s at the start, rising 0.008%/s per second to a 6%/s cap (see the build notes)
+  const TAP_FILL = 0.14, NEW_BAG_FILL = 0.4, COIN_PER_STONE = 50, WING_COST = 500, LEAK0 = 0.03, LEAKS = 0.00008;
+
+  let clock = 0;
+  const G = {
+    mode: 'title', mt: 0, t: 0, alt: 60, v: 0, th: 0, thv: 0, purse: 20, fortune: 0, wing: false, plots: {}, sel: null,
+    slideT: 0, creakT: 0, lost: 0, topAlt: 60, maxPop: 8, tossCD: 0, buzzT: 0, hornT: 0, failT: 0, newBest: false,
+    best: kit.best(), shake: 0, jy: 0, jv: 0, sc: 1, fogRise: 0, gust: null, rain: null, patterT: 0
+  };
+  const armsList = () => (G.wing ? [-4, -3, -2, -1, 1, 2, 3, 4] : [-3, -2, -1, 1, 2, 3]);
+  const piece = (type, lvl, fill) => ({ type, lvl, fill: fill === undefined ? NEW_BAG_FILL : fill, born: clock, swell: -9, glintT: Math.random(), smokeT: Math.random(), sail: Math.random() * 6 });
+  function freshTown() {
+    G.plots = {};
+    for (const a of [-4, -3, -2, -1, 1, 2, 3, 4]) G.plots[a] = null;
+    G.plots[-2] = piece('bag', 2, 0.9); G.plots[2] = piece('bag', 2, 0.9);
+    G.plots[-1] = piece('cottage', 1); G.plots[1] = piece('cottage', 1);
+    for (const a of [-2, -1, 1, 2]) G.plots[a].born = -10;
+    G.wing = false; G.sc = 1; G.purse = 20; G.alt = 60; G.v = 0; G.th = 0; G.thv = 0;
+  }
+  const count = (type) => armsList().reduce((n, a) => n + (G.plots[a] && G.plots[a].type === type ? 1 : 0), 0);
+  const priceN = (type, n) => Math.round(BASE[type][0] * Math.pow(BASE[type][1], n));
+  const price = (type) => priceN(type, count(type));
+  const thin = (alt) => 1 - 0.5 * clamp((alt - 90) / 60, 0, 1);
+  const leak = (t) => Math.min(0.06, LEAK0 + LEAKS * t);
+  const rainOn = (arm) => !!(G.rain && G.rain.on && Math.abs(arm - G.rain.x) <= 0.8);
+  const gustPushing = () => !!(G.gust && G.gust.phase === 'push');
+  function neighbours(arm) {
+    const out = [];
+    for (const d of [-1, 1]) { let a = arm + d; if (a === 0) a += d; if (armsList().includes(a)) out.push(a); }
+    return out;
+  }
+  function pieceWeight(p, arm) { const w = WT[p.type][p.lvl - 1]; return p.type !== 'bag' && rainOn(arm) ? w * 1.5 : w; }
+  function totals() {
+    let Wt = 8 + (G.wing ? 2 : 0) + 4 + G.purse / COIN_PER_STONE, L = 0, tau = 0;
+    const f = thin(G.alt);
+    for (const a of armsList()) {
+      const p = G.plots[a]; if (!p) continue;
+      const w = pieceWeight(p, a), l = p.type === 'bag' ? CAP[p.lvl - 1] * p.fill * f : 0;
+      Wt += w; L += l; tau += (w - l) * a;
+    }
+    return { W: Wt, L, tau };
+  }
+  function income() { let r = 0; for (const a of armsList()) { const p = G.plots[a]; if (p && p.type === 'cottage') r += INC[p.lvl - 1]; } return r; }
+  function population() { let n = 0; for (const a of armsList()) { const p = G.plots[a]; if (p && p.type === 'cottage') n += POP[p.lvl - 1]; } return n; }
+  function gustTorque() {
+    const g = G.gust; if (!g || g.phase !== 'push') return 0;
+    const env = Math.min(1, g.pt / 0.35, (3 - g.pt) / 0.45);
+    return g.dir * g.mag * Math.max(0, env);
+  }
+
+  // ---------- layout (screen geometry follows altitude and tilt) ----------
+  const LY = { u: 47, dcx: 195, dy: 540, thR: 0, n: 3, gap: 50, fogTop: 692, hudBot: 100 };
+  function layout() {
+    LY.hudBot = Math.max(H * 0.12, safeTop + 96);
+    LY.u = 0.12 * W * G.sc;
+    LY.n = G.wing ? 4 : 3;
+    LY.dcx = W / 2;
+    LY.gap = 0.06 * H * G.sc;
+    const a = G.mode === 'title' ? 62 + Math.sin(clock * 0.35) * 1.5 : G.alt;
+    let dy = H * (0.8 - 0.4 * clamp(a, -60, 150) / 150);
+    dy = Math.max(dy, LY.hudBot + LY.gap + 0.17 * H * G.sc + 8);
+    LY.dy = dy + 2 * Math.sin(clock * TAU * 0.3) + G.jy;
+    LY.thR = G.th * D2R;
+    LY.fogTop = H * 0.82 - G.fogRise;
+    LY.trayTop = H * 0.86; LY.trayBot = H - safeBot - 4;
+  }
+  function toWorld(px, py) { const c = Math.cos(LY.thR), s = Math.sin(LY.thR); return { x: LY.dcx + px * c - py * s, y: LY.dy + px * s + py * c }; }
+  function toDeck(x, y) { const dx = x - LY.dcx, dy = y - LY.dy, c = Math.cos(LY.thR), s = Math.sin(LY.thR); return { x: dx * c + dy * s, y: -dx * s + dy * c }; }
+  function visFill(p) { return G.mode === 'over' ? p.fill * Math.max(0, 1 - G.failT / 1.1) : p.fill; }
+  function swellOf(p) { const a = clock - p.swell; if (a < 0 || a > 0.25) return 1; const k = a / 0.25; return 1 + 0.06 * (1 - k) * Math.cos(k * Math.PI * 1.5); }
+  function bagGeom(arm, p) {
+    const bl = p.lvl - 1, baseH = [0.12, 0.145, 0.17][bl] * H * G.sc;
+    const baseW = Math.min(baseH * 0.8, [1.25, 1.42, 1.6][bl] * LY.u);
+    const f = visFill(p), sw = swellOf(p);
+    const h = baseH * (0.7 + 0.3 * f) * sw, w = baseW * (0.86 + 0.14 * f) * sw;
+    const cr = toWorld(arm * LY.u, 0);
+    const nx = cr.x, ny = cr.y - LY.gap;
+    return { nx, ny, w, h, cx: nx, cy: ny - h / 2, neck: baseW * 0.22 };
+  }
+  function profileHW(t, w, nk) {
+    if (t < 0.5) { const e = (0.5 - t) / 0.5; return (w / 2) * Math.sqrt(Math.max(0, 1 - e * e)); }
+    const k = (t - 0.5) / 0.5; return nk / 2 + (w / 2 - nk / 2) * Math.pow(Math.cos((k * Math.PI) / 2), 1.2);
+  }
+  function bagAt(x, y) {
+    let best = null, bd = 1e9;
+    for (const a of armsList()) {
+      const p = G.plots[a]; if (!p || p.type !== 'bag') continue;
+      // the drawn teardrop plus 8 px
+      const g = bagGeom(a, p), ly = y - g.ny;
+      if (ly < -g.h - 8 || ly > 8) continue;
+      if (Math.abs(x - g.nx) > profileHW(clamp((ly + g.h) / g.h, 0, 1), g.w, g.neck) + 8) continue;
+      const d = Math.hypot(x - g.cx, y - g.cy); if (d < bd) { bd = d; best = a; }
+    }
+    return best;
+  }
+  const strongboxPos = () => toWorld(0, -0.1 * LY.u + bowPx());
+  const bowPx = () => Math.min(6, G.purse / 100);
+
+  // ---------- tray ----------
+  function noEmpty() { return armsList().every((a) => G.plots[a]); }
+  function chips() {
+    if (G.sel === null || G.mode !== 'play') return [];
+    const p = G.plots[G.sel], list = [];
+    if (!p) {
+      list.push({ k: 'cottage', label: 'Cottage', sub: '+1 a sec · 3 st', cost: price('cottage'), icon: 'cottage' });
+      list.push({ k: 'bag', label: 'Gasbag', sub: 'lifts 9 · 1 st', cost: price('bag'), icon: 'bag' });
+      list.push({ k: 'pump', label: 'Wind pump', sub: 'fills 2.5%/s · 2 st', cost: price('pump'), icon: 'pump' });
+    } else {
+      if (p.lvl < 3) {
+        const n = p.lvl + 1;
+        const sub = p.type === 'cottage' ? 'L' + n + ' · ' + INC[n - 1] + '/s · ' + WT.cottage[n - 1] + ' st'
+          : p.type === 'bag' ? 'L' + n + ' · lifts ' + CAP[n - 1] : 'L' + n + ' · fills ' + PUMPR[n - 1] * 100 + '%/s';
+        list.push({ k: 'up', label: 'Upgrade', sub, cost: UPC[p.type][p.lvl - 1], icon: 'up' });
+      }
+      list.push({ k: 'down', label: 'Pull down', sub: 'no refund', cost: 0, icon: 'down' });
+    }
+    if (!G.wing && noEmpty()) list.push({ k: 'wing', label: 'Wing', sub: '+2 plots · 2 st', cost: WING_COST, icon: 'wing' });
+    const pad = 12, gapc = 8, top = LY.trayTop + 26, bot = LY.trayBot - 6;
+    const h = Math.max(40, Math.min(60, bot - top)), cw = (W - pad * 2 - gapc * 2) / 3;
+    const total = list.length * cw + (list.length - 1) * gapc, x0 = (W - total) / 2;
+    list.forEach((c, i) => { c.x = x0 + i * (cw + gapc); c.y = top; c.w = cw; c.h = h; c.ok = c.cost <= G.purse + 1e-9; });
+    return list;
+  }
+
+  // ---------- particles ----------
+  let parts = [], fallers = [], rings = [];
+  function puff(x, y, vx, vy, r0, r1, life, col) { parts.push({ k: 'puff', x, y, vx, vy, r0, r1, life, max: life, seed: Math.random() * 10, col: col || C.ink }); }
+  function glint(ax, ay, bx, by, dur, delay) { parts.push({ k: 'glint', ax, ay, bx, by, t: -(delay || 0), dur, life: 9 }); }
+  function coin(x, y, vx, vy) { parts.push({ k: 'coin', x, y, vx, vy, life: 3, spin: Math.random() * 6, vs: rnd(8, 16) }); }
+  function splash(x, y, n) { parts.push({ k: 'splash', x, y, life: 0.7, max: 0.7, n: n || 5 }); }
+  function updateParts(dt) {
+    for (const p of parts) {
+      p.life -= dt;
+      if (p.k === 'puff') { p.x += p.vx * dt; p.y += p.vy * dt; }
+      else if (p.k === 'glint') { p.t += dt; if (p.t >= p.dur) p.life = 0; }
+      else if (p.k === 'coin') { p.vy += 620 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.spin += p.vs * dt; if (p.y > LY.fogTop + 14) { p.life = 0; if (Math.random() < 0.35) splash(p.x, LY.fogTop + 6, 3); } }
+      else if (p.k === 'streak') { p.x += p.vx * dt; }
+      else if (p.k === 'rain') { p.x += p.vx * dt; p.y += p.vy * dt; if (p.y > p.end) p.life = 0; }
+    }
+    parts = parts.filter((p) => p.life > 0);
+    if (parts.length > 500) parts.splice(0, parts.length - 500);
+    for (const f of fallers) {
+      f.t += dt;
+      if (f.phase === 'slide') {
+        f.sv += 760 * dt; f.d += f.side * f.sv * dt; f.tip = Math.min(0.5, f.t * 1.2);
+        const Lh = (LY.n + 0.5) * LY.u;
+        const wp = toWorld(f.d, 0); f.x = wp.x; f.y = wp.y; f.rot = LY.thR + f.side * f.tip;
+        if (Math.abs(f.d) > Lh + 0.25 * LY.u) { f.phase = 'fall'; f.vx = f.side * f.sv * Math.cos(LY.thR) * 0.8; f.vy = 20 + f.sv * Math.abs(Math.sin(LY.thR)); f.vr = f.side * 3.5; }
+      } else {
+        f.vy += 900 * dt; f.x += f.vx * dt; f.y += f.vy * dt; f.rot += f.vr * dt;
+        if (f.y > LY.fogTop + 50) { f.dead = true; splash(f.x, LY.fogTop + 4, 9); puff(f.x, LY.fogTop + 2, 0, -14, 4, 22, 0.9); }
+      }
+    }
+    fallers = fallers.filter((f) => !f.dead);
+    rings = rings.filter((r) => clock - r.t < 0.45);
+  }
+
+  // ---------- run lifecycle ----------
+  function startRun() {
+    freshTown();
+    Object.assign(G, {
+      mode: 'play', mt: 0, t: 0, fortune: 0, pumps: 0, tosses: 0, sel: null, slideT: 0, creakT: 0, lost: 0, topAlt: 60, maxPop: population(),
+      tossCD: 0, buzzT: 0, hornT: 0, failT: 0, newBest: false, sealSound: false, shake: 0, jy: 0, jv: 0, fogRise: 0, patterT: 0,
+      gust: { phase: 'none', next: 60 + rnd(-2, 2), pt: 0, dir: 1, mag: 6 },
+      rain: { on: false, next: 120, x: 0, dir: 1, pt: 0 }
+    });
+    parts = []; fallers = []; D.queue = []; D.tiltT = 0; D.lastBuy = clock; D.tokens = 1;
+    kit.buzz('light'); sfx.tap();
+  }
+  function fail() {
+    G.mode = 'over'; G.mt = 0; G.failT = 0; G.sel = null; G.shake = 9;
+    G.score = Math.floor(G.fortune);
+    G.newBest = kit.saveBest(G.score); G.best = kit.best();
+    kit.buzz('heavy'); sfx.sink();
+    for (let i = 0; i < 6; i++) puff(LY.dcx + rnd(-90, 90), LY.fogTop + rnd(-4, 8), rnd(-20, 20), -rnd(6, 20), 3, rnd(14, 26), rnd(0.8, 1.4));
+  }
+
+  // ---------- actions (taps go here, from fingers and from the demo) ----------
+  function pump(arm) {
+    const p = G.plots[arm]; if (!p || p.type !== 'bag') return;
+    p.fill = Math.min(1, p.fill + TAP_FILL); p.swell = clock; G.pumps = (G.pumps || 0) + 1;
+    const g = bagGeom(arm, p);
+    for (let i = 0; i < 2; i++) puff(g.nx + (i ? 1 : -1) * g.neck * 0.7, g.ny + 2, (i ? 1 : -1) * rnd(14, 30), rnd(4, 14), 1.5, 9, 0.55);
+    sfx.pump();
+  }
+  function toss() {
+    if (G.tossCD > 0 || G.purse < 1) return;
+    const amt = G.purse < 10 ? G.purse : Math.max(10, Math.floor(G.purse / 2));
+    G.purse -= amt; G.tossCD = 1; G.tosses = (G.tosses || 0) + 1; G.jv -= 70;
+    const sb = strongboxPos(), n = Math.min(34, 6 + Math.floor(amt / 12));
+    for (let i = 0; i < n; i++) { const side = i % 2 ? 1 : -1; coin(sb.x + side * 4, sb.y - 4, side * rnd(70, 300), -rnd(120, 300)); }
+    sfx.toss(); kit.buzz('light');
+  }
+  function buy(c) {
+    const arm = G.sel, p = G.plots[arm];
+    if (!c.ok) { sfx.creak(); return false; }
+    if (c.k === 'down') {
+      if (!p) return false;
+      G.plots[arm] = null;
+      const w = toWorld(arm * LY.u, -0.3 * LY.u);
+      for (let i = 0; i < 4; i++) puff(w.x + rnd(-12, 12), w.y + rnd(-8, 8), rnd(-20, 20), -rnd(5, 20), 2, 12, 0.7);
+      tone(120, 0.12, 'triangle', 0.06, 70);
+      return true;
+    }
+    G.purse -= c.cost;
+    if (c.k === 'wing') {
+      G.wing = true; G.plots[-4] = null; G.plots[4] = null; G.wingBorn = clock;
+    } else if (c.k === 'up') {
+      if (!p || p.lvl >= 3) return false;
+      p.lvl++; p.born = clock;
+    } else {
+      G.plots[arm] = piece(c.k, 1, c.k === 'bag' ? NEW_BAG_FILL : undefined);
+    }
+    const sb = strongboxPos(), tw = c.k === 'wing' ? toWorld(0, -0.3 * LY.u) : toWorld(arm * LY.u, -0.4 * LY.u);
+    for (let i = 0; i < 5; i++) glint(sb.x, sb.y - 6, tw.x + rnd(-6, 6), tw.y + rnd(-4, 4), 0.42, i * 0.05);
+    sfx.buy(); kit.buzz('light');
+    G.maxPop = Math.max(G.maxPop, population());
+    return true;
+  }
+  function handleTap(x, y) {
+    if (G.mode === 'title') { startRun(); return; }
+    if (G.mode === 'paused') { G.mode = 'play'; last = performance.now(); return; }
+    if (G.mode === 'over') { if (G.mt > 0.8) startRun(); return; }
+    if (G.mode !== 'play') return;
+    layout();
+    if (G.sel !== null && y >= LY.trayTop) {
+      const c = chips().find((q) => x >= q.x && x <= q.x + q.w && y >= q.y - 4 && y <= q.y + q.h + 4);
+      if (c) buy(c);
+      return;
+    }
+    const b = bagAt(x, y);
+    if (b !== null) { pump(b); return; }
+    const d = toDeck(x, y), u = LY.u;
+    // the strongbox (plus a finger's margin)
+    if (Math.abs(d.x) <= u * 0.11 + 9 && d.y > -0.27 * u - 9 + bowPx() && d.y < 9 + bowPx()) { toss(); return; }
+    const arm = Math.round(d.x / u);
+    if (arm !== 0 && armsList().includes(arm) && Math.abs(d.x - arm * u) <= u * 0.5 && d.y > -1.9 * u && d.y < 0.6 * u) {
+      if (G.sel !== arm) tone(900, 0.03, 'triangle', 0.025);
+      G.sel = arm; return;
+    }
+    G.sel = null;
+  }
+
+  // ---------- update ----------
+  function slideOff(side) {
+    const cand = armsList().filter((a) => sgn(a) === side && G.plots[a] && G.plots[a].type !== 'bag').sort((a, b) => Math.abs(b) - Math.abs(a));
+    if (!cand.length) return;
+    const a = cand[0], p = G.plots[a];
+    G.plots[a] = null; G.lost++;
+    const wp = toWorld(a * LY.u, 0);
+    fallers.push({ p: Object.assign({}, p, { born: -10 }), phase: 'slide', d: a * LY.u, side, sv: 40, t: 0, tip: 0, x: wp.x, y: wp.y, rot: LY.thR });
+    G.shake = Math.max(G.shake, 5); kit.buzz('medium'); sfx.slide();
+  }
+  function updatePlay(dt) {
+    G.t += dt;
+    const lam = leak(G.t);
+    // gusts (from 60 s)
+    const g = G.gust;
+    if (g.phase === 'none' && G.t >= g.next) {
+      g.phase = 'warn'; g.pt = 0; g.dir = Math.random() < 0.5 ? -1 : 1;
+      g.mag = Math.min(12, 6 + 0.02 * (G.t - 60));
+      g.next = G.t + Math.max(9, 18 - 0.03 * (G.t - 60)) + rnd(-2, 2);
+      sfx.gust();
+    }
+    if (g.phase !== 'none') {
+      g.pt += dt;
+      if (g.phase === 'warn' && g.pt >= 1.5) { g.phase = 'push'; g.pt = 0; }
+      else if (g.phase === 'push' && g.pt >= 3) { g.phase = 'none'; g.pt = 0; }
+      if (Math.random() < dt * (g.phase === 'warn' ? 9 : 14)) {
+        const y = LY.dy - rnd(0.02, 0.32) * H;
+        parts.push({ k: 'streak', x: g.dir > 0 ? -rnd(20, 160) : W + rnd(20, 160), y, vx: g.dir * rnd(520, 760), len: rnd(50, 130), life: 1.6, max: 1.6, dir: g.dir });
+      }
+    }
+    // rain clouds (from 120 s)
+    const r = G.rain;
+    if (!r.on && G.t >= r.next) {
+      r.on = true; r.pt = 0; r.dir = Math.random() < 0.5 ? -1 : 1;
+      r.next = G.t + (G.t >= 240 ? 20 : 25);
+    }
+    if (r.on) {
+      r.pt += dt; const span = LY.n + 2.2;
+      r.x = lerp(-r.dir * span, r.dir * span, r.pt / 8);
+      if (r.pt >= 8) r.on = false;
+      const cx = LY.dcx + r.x * LY.u, cy = LY.dy - LY.gap - 0.17 * H * G.sc - 12;
+      for (let i = 0; i < 2; i++) if (Math.random() < dt * 45) parts.push({ k: 'rain', x: cx + rnd(-0.9, 0.9) * LY.u, y: cy + 6, vx: -20 * r.dir + (gustPushing() ? g.dir * 80 : 0), vy: rnd(300, 380), end: LY.dy + rnd(-10, 20), life: 2 });
+      G.patterT -= dt; if (G.patterT <= 0) { G.patterT = rnd(0.05, 0.16); sfx.patter(); }
+    }
+    // income, leak, pumps
+    const inc = income();
+    G.purse += inc * dt; G.fortune += inc * dt;
+    const gustK = gustPushing() ? 2 : 1;
+    for (const a of armsList()) {
+      const p = G.plots[a]; if (!p) continue;
+      if (p.type === 'bag') p.fill = Math.max(0, p.fill - lam * (rainOn(a) ? 2 : 1) * dt);
+      else if (p.type === 'pump') {
+        for (const nb of neighbours(a)) { const q = G.plots[nb]; if (q && q.type === 'bag') q.fill = Math.min(1, q.fill + PUMPR[p.lvl - 1] * gustK * dt); }
+        p.sail += dt * (1.6 + p.lvl * 0.4) * (gustPushing() ? 2.6 : 1);
+      } else if (p.type === 'cottage') {
+        p.glintT -= dt; p.smokeT -= dt;
+        if (p.glintT <= 0 || p.smokeT <= 0) {
+          const cp = chimneyPos(a, p);
+          if (p.glintT <= 0) { p.glintT = rnd(0.85, 1.15); const sb = strongboxPos(); glint(cp.x, cp.y, sb.x, sb.y - 4, 0.7); }
+          if (p.smokeT <= 0) { p.smokeT = rnd(0.45, 0.7); puff(cp.x, cp.y - 2, 8 + (gustPushing() ? g.dir * 60 : 0), -rnd(14, 22), 1.2, 6 + p.lvl, 1.5); }
+        }
+      }
+    }
+    // altitude
+    const T = totals();
+    const vt = clamp(0.5 * (T.L - T.W), -6, 6);
+    G.v += (vt - G.v) * Math.min(1, 2 * dt);
+    G.alt += G.v * dt;
+    G.topAlt = Math.max(G.topAlt, G.alt);
+    // tilt: critically damped spring toward the torque target
+    const thT = clamp(1.5 * (T.tau + gustTorque()), -30, 30), om = 7.5;
+    G.thv += (om * om * (thT - G.th) - 2 * om * G.thv) * dt;
+    G.th = clamp(G.th + G.thv * dt, -34, 34);
+    if (Math.abs(G.th) >= 18) { G.slideT += dt; if (G.slideT >= 1.2) { G.slideT = 0; slideOff(sgn(G.th)); } } else G.slideT = 0;
+    if (Math.abs(G.th) >= 12) { G.creakT -= dt; if (G.creakT <= 0) { G.creakT = 1.1; sfx.creak(); } } else G.creakT = 0.2;
+    // warnings
+    if (G.alt < 15) { G.hornT -= dt; if (G.hornT <= 0) { G.hornT = 2; sfx.horn(); } } else G.hornT = 0;
+    if (G.alt < 10) { G.buzzT -= dt; if (G.buzzT <= 0) { G.buzzT = 1; kit.buzz('medium'); } } else G.buzzT = 0;
+    G.fogRise = lerp(G.fogRise, G.alt < 20 ? 6 : 0, Math.min(1, dt * 4));
+    G.tossCD = Math.max(0, G.tossCD - dt);
+    G.maxPop = Math.max(G.maxPop, population());
+    if (G.sel !== null && !armsList().includes(G.sel)) G.sel = null;
+    layout();
+    if (D.on) demoUpdate(dt);
+    if (G.alt <= 0) { G.alt = 0; fail(); }
+  }
+  function chimneyPos(arm, p) {
+    const P = COT[p.lvl - 1], u = LY.u;
+    return toWorld(arm * u + (P.ww * 0.45 + 0.055) * u, -(P.wh + P.rh * 0.95) * u);
+  }
+  function update(dt) {
+    clock += dt; G.mt += dt;
+    G.sc = lerp(G.sc, G.wing ? 0.86 : 1, Math.min(1, dt * 6));
+    // jump spring for the ballast bob
+    G.jv += (-90 * G.jy - 12 * G.jv) * dt; G.jy += G.jv * dt;
+    G.shake = Math.max(0, G.shake - 30 * dt);
+    const vv = G.mode === 'play' ? G.v : G.mode === 'over' ? -5 : Math.cos(clock * 0.35) * 0.5;
+    for (const [list, k] of [[cloudsFar, 1.1], [cloudsNear, 2.4]]) {
+      for (const c of list) {
+        c.x += c.sp * dt; c.y += vv * k * dt;
+        if (c.x > W + 20) c.x = -c.s.w - 20;
+        if (c.y > H * 0.86) c.y = LY.hudBot - c.s.h - rnd(0, 60);
+        if (c.y < LY.hudBot - c.s.h - 70) c.y = H * 0.84 - rnd(0, 40);
+      }
+    }
+    if (G.mode === 'play') updatePlay(dt);
+    else if (G.mode === 'over') {
+      G.failT += dt; G.alt = Math.max(-200, G.alt - (20 + G.failT * 120) * dt);
+      G.th *= Math.pow(0.4, dt);
+      layout();
+      if (D.on && G.mt > 2.6) startRun();
+    } else {
+      G.th *= Math.pow(0.2, dt);
+      for (const a of armsList()) { const p = G.plots[a]; if (p && p.type === 'pump') p.sail += dt * 2; }
+    }
+    if (G.mode !== 'play') {
+      if (G.mode === 'title') for (const a of armsList()) {
+        const p = G.plots[a];
+        if (p && p.type === 'cottage') { p.smokeT -= dt; if (p.smokeT <= 0) { p.smokeT = rnd(0.5, 0.8); const cp = chimneyPos(a, p); puff(cp.x, cp.y - 2, 8, -rnd(14, 22), 1.2, 7, 1.5); } }
+      }
+      layout();
+    }
+    updateParts(dt);
+  }
+
+  // ---------- demo autopilot ----------
+  const D = { on: false, acc: 0, tokens: 1, lastBuy: 0, queue: [], tiltT: 0 };
+  function demoTap(x, y) { rings.push({ x, y, t: clock }); handleTap(x, y); }
+  function plotPoint(arm) { return toWorld(arm * LY.u, -0.18 * LY.u); }
+  function tapPlot(arm) { const p = plotPoint(arm); demoTap(p.x, p.y); }
+  function tapChip(arm, key) {
+    if (G.mode !== 'play') return;
+    if (G.sel !== arm) tapPlot(arm);
+    const c = chips().find((q) => q.k === key);
+    if (c && c.ok) demoTap(c.x + c.w / 2, c.y + c.h / 2);
+  }
+  function schedule(steps) {
+    let t = clock + 0.05;
+    for (const s of steps) {
+      D.queue.push({ at: t, fn: () => tapPlot(s.arm) });
+      D.queue.push({ at: t + 0.35, fn: () => tapChip(s.arm, s.key) });
+      t += 0.6;
+    }
+  }
+  function model(plots, wing, purse) {
+    let Wt = 8 + (wing ? 2 : 0) + 4 + purse / COIN_PER_STONE, L = 0, tau = 0, inc = 0;
+    const arms = wing ? [-4, -3, -2, -1, 1, 2, 3, 4] : [-3, -2, -1, 1, 2, 3];
+    for (const a of arms) {
+      const p = plots[a]; if (!p) continue;
+      const w = WT[p.type][p.lvl - 1], l = p.type === 'bag' ? CAP[p.lvl - 1] * 0.85 : 0;
+      Wt += w; L += l; tau += (w - l) * a;
+      if (p.type === 'cottage') inc += INC[p.lvl - 1];
+    }
+    return { N: L - Wt, L, tau, inc };
+  }
+  function bestAction() {
+    const base = model(G.plots, G.wing, G.purse), arms = armsList(), opts = [];
+    const empties = arms.filter((a) => !G.plots[a]);
+    for (const a of empties) for (const type of ['cottage', 'bag', 'pump']) {
+      const n = count(type), c1 = priceN(type, n);
+      opts.push({ steps: [{ arm: a, key: type }], cost: c1, ch: { [a]: { type, lvl: 1 } } });
+      if (a > 0 && empties.includes(-a)) opts.push({ steps: [{ arm: a, key: type }, { arm: -a, key: type }], cost: c1 + priceN(type, n + 1), ch: { [a]: { type, lvl: 1 }, [-a]: { type, lvl: 1 } } });
+    }
+    for (const a of arms) {
+      const p = G.plots[a]; if (!p || p.lvl >= 3) continue;
+      const c = UPC[p.type][p.lvl - 1];
+      opts.push({ steps: [{ arm: a, key: 'up' }], cost: c, ch: { [a]: { type: p.type, lvl: p.lvl + 1 } } });
+      const q = G.plots[-a];
+      if (a > 0 && q && q.type === p.type && q.lvl === p.lvl) opts.push({ steps: [{ arm: a, key: 'up' }, { arm: -a, key: 'up' }], cost: 2 * c, ch: { [a]: { type: p.type, lvl: p.lvl + 1 }, [-a]: { type: p.type, lvl: p.lvl + 1 } } });
+    }
+    if (!G.wing && !empties.length) opts.push({ steps: [{ arm: arms[arms.length - 1], key: 'wing' }], cost: WING_COST, ch: {}, wing: true });
+    let best = null, br = 0;
+    for (const o of opts) {
+      if (o.cost > G.purse) continue;
+      const pl = Object.assign({}, G.plots, o.ch);
+      const m = model(pl, G.wing || !!o.wing, G.purse - o.cost);
+      if (m.N < 3 || Math.abs(m.tau) > 6) continue;
+      let r = 10 * (m.inc - base.inc) + (base.N < 8 ? 5 * (m.L - base.L) : 0) - 2 * Math.abs(m.tau);
+      for (const a in o.ch) if (o.ch[a].type === 'pump') {
+        const nb = neighbours(+a).filter((x) => pl[x] && pl[x].type === 'bag').length;
+        if (nb >= 2) r += 15;
+      }
+      if (o.wing) r += 25;
+      if (r > br) { br = r; best = o; }
+    }
+    return best;
+  }
+  function tiltFix() {
+    const side = sgn(G.th), arms = armsList().filter((a) => sgn(a) === side).sort((a, b) => Math.abs(b) - Math.abs(a));
+    for (const a of arms) { const p = G.plots[a]; if (p && p.type === 'bag' && p.lvl < 3 && UPC.bag[p.lvl - 1] <= G.purse) return schedule([{ arm: a, key: 'up' }]); }
+    for (const a of arms) if (!G.plots[a] && price('bag') <= G.purse) return schedule([{ arm: a, key: 'bag' }]);
+    for (const a of arms) { const p = G.plots[a]; if (p && p.type === 'cottage') return schedule([{ arm: a, key: 'down' }]); }
+  }
+  function pickBag() {
+    const bags = armsList().filter((a) => G.plots[a] && G.plots[a].type === 'bag');
+    if (!bags.length) return null;
+    const f = (a) => G.plots[a].fill;
+    const thr = G.alt < 30 || G.v < -1 ? 0.9 : 0.75;
+    let cands = [];
+    if (Math.abs(G.th) > 6) cands = bags.filter((a) => sgn(a) === sgn(G.th) && f(a) < 0.97);
+    if (!cands.length && G.gust && G.gust.phase !== 'none') cands = bags.filter((a) => sgn(a) === G.gust.dir && f(a) < 0.97);
+    if (!cands.length) cands = bags.filter((a) => f(a) < thr);
+    if (!cands.length) return null;
+    return cands.reduce((m, a) => (f(a) < f(m) ? a : m), cands[0]);
+  }
+  function demoUpdate(dt) {
+    for (let i = 0; i < D.queue.length;) { if (D.queue[i].at <= clock) { const q = D.queue.splice(i, 1)[0]; q.fn(); if (G.mode !== 'play') return; } else i++; }
+    D.tokens = Math.min(1.5, D.tokens + 6 * dt);
+    D.acc += dt; if (D.acc < 0.15) return; D.acc -= 0.15;
+    const gusting = G.gust && G.gust.phase !== 'none';
+    D.tiltT = Math.abs(G.th) > 12 && !gusting ? D.tiltT + 0.15 : 0;
+    if (G.alt < 15 && G.v < 0 && G.purse >= 40 && G.tossCD <= 0) { const s = strongboxPos(); demoTap(s.x, s.y); return; }
+    if (D.tokens >= 1) {
+      const b = pickBag();
+      if (b !== null) { D.tokens -= 1; const g = bagGeom(b, G.plots[b]); demoTap(g.cx, g.cy); }
+    }
+    if (D.queue.length) return;
+    if (D.tiltT > 1) { D.tiltT = 0; D.lastBuy = clock; tiltFix(); return; }
+    if (clock - D.lastBuy >= 1.2 && G.alt > 25 && G.v > -1) {
+      const o = bestAction();
+      if (o) { D.lastBuy = clock + 0.6 * (o.steps.length - 1); schedule(o.steps); }
+    }
+  }
+
+  // ---------- drawing helpers ----------
+  let washK = 1;
+  const P2 = () => new Path2D();
+  function rectP(x, y, w, h) { const p = P2(); p.rect(x, y, w, h); return p; }
+  function fillLight(p, col) { ctx.fillStyle = col || C.light; ctx.fill(p); }
+  function wash(p, col, a) { if (washK <= 0) return; ctx.save(); ctx.translate(1.5, 1.5); ctx.globalAlpha = (a || 0.85) * washK; ctx.fillStyle = col; ctx.fill(p); ctx.restore(); }
+  function inkP(p, lw) { ctx.lineWidth = lw || 1.25; ctx.strokeStyle = C.ink; ctx.stroke(p); }
+  function hatchIn(clip, x, y, w, h, alpha, cross) {
+    if (washK <= 0) return;
+    ctx.save(); ctx.clip(clip); ctx.globalAlpha = alpha * washK; ctx.fillStyle = patA; ctx.fillRect(x, y, w, h);
+    if (cross) { ctx.fillStyle = patB; ctx.fillRect(cross.x, cross.y, cross.w, cross.h); }
+    ctx.restore();
+  }
+  function seg(pts, lw, alpha) {
+    ctx.beginPath(); for (let i = 0; i < pts.length; i += 4) { ctx.moveTo(pts[i], pts[i + 1]); ctx.lineTo(pts[i + 2], pts[i + 3]); }
+    ctx.lineWidth = lw || 1; ctx.strokeStyle = C.ink; if (alpha) ctx.globalAlpha = alpha; ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  const cw = new Map();
+  function charW(ch) { const k = ctx.font + '|' + ch; let v = cw.get(k); if (v === undefined) { v = ctx.measureText(ch).width; cw.set(k, v); } return v; }
+  function txt(s, x, y, size, o) {
+    o = o || {};
+    ctx.font = (o.ital ? 'italic ' : '') + size + 'px ' + (o.ital ? ITAL : CAPS);
+    if (!o.ital) s = String(s).toUpperCase();
+    ctx.fillStyle = o.col || C.ink; ctx.textBaseline = 'alphabetic';
+    const tr = (o.track !== undefined ? o.track : o.ital ? 0 : 0.12) * size, align = o.align || 'center';
+    if (!tr) { ctx.textAlign = align; ctx.fillText(s, x, y); ctx.textAlign = 'left'; return ctx.measureText(s).width; }
+    ctx.textAlign = 'left';
+    const chars = Array.from(s); let w = 0; for (const ch of chars) w += charW(ch); w += tr * (chars.length - 1);
+    let px = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+    for (const ch of chars) { ctx.fillText(ch, px, y); px += charW(ch) + tr; }
+    return w;
+  }
+  function coinGlyph(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fillStyle = C.ochre; ctx.fill(); ctx.lineWidth = 0.9; ctx.strokeStyle = C.ink; ctx.stroke(); ctx.beginPath(); ctx.arc(x, y, r * 0.55, 0, TAU); ctx.lineWidth = 0.6; ctx.stroke(); }
+  function fleuron(x, y, s, rot) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot || 0); ctx.fillStyle = C.ink;
+    for (let k = 0; k < 4; k++) { ctx.rotate(Math.PI / 2); ctx.beginPath(); ctx.ellipse(0, -s * 0.55, s * 0.2, s * 0.45, 0, 0, TAU); ctx.fill(); }
+    ctx.beginPath(); ctx.arc(0, 0, s * 0.16, 0, TAU); ctx.fillStyle = C.light; ctx.fill(); ctx.restore();
+  }
+
+  // ---------- cottage ----------
+  const COT = [
+    { ww: 0.36, wh: 0.46, rh: 0.4, st: 1 },
+    { ww: 0.38, wh: 0.8, rh: 0.4, st: 2, dormer: true },
+    { ww: 0.3, wh: 1.18, rh: 0.54, st: 3, clock: true }
+  ];
+  function drawCottage(lvl, u) {
+    const P = COT[lvl - 1], ww = P.ww * u, wh = P.wh * u, rh = P.rh * u, eave = 0.07 * u;
+    // chimney behind the roof
+    const chx = ww * 0.45, chw = 0.11 * u, chTop = -wh - rh * 0.95;
+    const ch = rectP(chx, chTop, chw, rh * 0.85);
+    fillLight(ch); wash(ch, C.madder); inkP(ch, 1.1);
+    seg([chx - 0.01 * u, chTop, chx + chw + 0.01 * u, chTop], 1.6);
+    // walls with half-timbering
+    const wall = rectP(-ww, -wh, ww * 2, wh);
+    fillLight(wall);
+    hatchIn(wall, ww * 0.42, -wh, ww, wh, 0.32);
+    const sH = wh / P.st, pts = [];
+    for (let s = 0; s < P.st; s++) {
+      const y0 = -s * sH, y1 = y0 - sH;
+      pts.push(-ww, y1, ww, y1);
+      pts.push(-ww / 3, y0, -ww / 3, y1, ww / 3, y0, ww / 3, y1);
+      if (s % 2 === 0) pts.push(-ww, y0, -ww / 3, y1, ww, y0, ww / 3, y1); else pts.push(-ww / 3, y0, -ww, y1, ww / 3, y0, ww, y1);
+    }
+    seg(pts, 0.9, 0.85);
+    // windows
+    const win = (x, y, s) => { const r = rectP(x - s / 2, y - s / 2, s, s); fillLight(r); wash(r, C.ochre, 0.45); inkP(r, 0.9); seg([x, y - s / 2, x, y + s / 2, x - s / 2, y, x + s / 2, y], 0.7); };
+    for (let s = 0; s < P.st; s++) {
+      const yc = -s * sH - sH * 0.55;
+      if (s === 0) {
+        const dr = rectP(-0.07 * u, -sH * 0.62, 0.14 * u, sH * 0.62); ctx.fillStyle = C.ink; ctx.fill(dr);
+        win(-ww * 0.67, yc, 0.13 * u); win(ww * 0.67, yc, 0.13 * u);
+      } else { win(-ww * 0.67, yc, 0.13 * u); win(0, yc, 0.13 * u); win(ww * 0.67, yc, 0.13 * u); }
+    }
+    inkP(wall, 1.5);
+    // roof
+    const roof = P2(); roof.moveTo(-ww - eave, -wh); roof.lineTo(0, -wh - rh); roof.lineTo(ww + eave, -wh); roof.closePath();
+    fillLight(roof); wash(roof, C.verd);
+    hatchIn(roof, 0, -wh - rh, ww + eave, rh, 0.5);
+    ctx.save(); ctx.clip(roof); const rp = [];
+    for (let k = 1; k < 4; k++) { const y = -wh - rh * k / 4.2; rp.push(-ww - eave, y, ww + eave, y); }
+    seg(rp, 0.6, 0.5); ctx.restore();
+    inkP(roof, 1.5);
+    if (P.dormer) {
+      const dx = -ww * 0.35, dy = -wh - rh * 0.28, dw = 0.12 * u;
+      const dm = P2(); dm.moveTo(dx - dw, dy + 0.1 * u); dm.lineTo(dx - dw, dy); dm.lineTo(dx, dy - 0.11 * u); dm.lineTo(dx + dw, dy); dm.lineTo(dx + dw, dy + 0.1 * u); dm.closePath();
+      fillLight(dm); wash(dm, C.verd, 0.5); inkP(dm, 1); win(dx, dy + 0.03 * u, 0.09 * u);
+    }
+    if (P.clock) {
+      const cy = -wh - rh * 0.4, r = 0.085 * u, cc = P2(); cc.arc(0, cy, r, 0, TAU);
+      fillLight(cc); wash(cc, C.ochre, 0.5); inkP(cc, 1);
+      const a = clock * 0.5; seg([0, cy, Math.sin(a) * r * 0.75, cy - Math.cos(a) * r * 0.75, 0, cy, Math.sin(a / 12) * r * 0.5, cy - Math.cos(a / 12) * r * 0.5], 0.8);
+    }
+  }
+  // ---------- wind pump ----------
+  function drawPump(p, u) {
+    const hT = [1.2, 1.4, 1.6][p.lvl - 1] * u, bw = 0.26 * u, tw = 0.07 * u;
+    // bellows box
+    const bx = rectP(-0.2 * u, -0.17 * u, 0.4 * u, 0.17 * u);
+    fillLight(bx); wash(bx, C.timber, 0.6); hatchIn(bx, 0, -0.17 * u, 0.2 * u, 0.17 * u, 0.4);
+    const zz = []; for (let k = 0; k < 5; k++) { const x = -0.16 * u + k * 0.08 * u; zz.push(x, -0.15 * u, x + 0.04 * u, -0.02 * u); }
+    seg(zz, 0.7, 0.7); inkP(bx, 1.1);
+    // lattice tower
+    const n = 3 + p.lvl, pts = [-bw, -0.17 * u, -tw, -hT, bw, -0.17 * u, tw, -hT];
+    const hwAt = (y) => bw + (tw - bw) * ((-y - 0.17 * u) / (hT - 0.17 * u));
+    for (let k = 0; k < n; k++) {
+      const y0 = -0.17 * u - (hT - 0.17 * u) * (k / n), y1 = -0.17 * u - (hT - 0.17 * u) * ((k + 1) / n), h0 = hwAt(y0), h1 = hwAt(y1);
+      pts.push(-h0, y0, h1, y1, h0, y0, -h1, y1, -h1, y1, h1, y1);
+    }
+    seg(pts.slice(0, 8), 1.5); seg(pts.slice(8), 0.8, 0.85);
+    // sails
+    const R = [0.5, 0.58, 0.66][p.lvl - 1] * u;
+    ctx.save(); ctx.translate(0, -hT); ctx.rotate(p.sail);
+    for (let k = 0; k < 4; k++) {
+      ctx.rotate(Math.PI / 2);
+      const s = P2(); s.moveTo(R * 0.22, 0); s.lineTo(R, 0); s.lineTo(R * 0.95, R * 0.26); s.lineTo(R * 0.26, R * 0.12); s.closePath();
+      fillLight(s); wash(s, C.ochre); inkP(s, 1);
+      seg([0, 0, R, 0, R * 0.6, 0, R * 0.58, R * 0.19], 0.8);
+    }
+    ctx.restore();
+    const hub = P2(); hub.arc(0, -hT, 0.05 * u, 0, TAU); fillLight(hub); wash(hub, C.verd); inkP(hub, 1);
+    if (p.lvl === 3) { // a little tail vane on the tallest pumps
+      const tv = P2(); tv.moveTo(0.05 * u, -hT); tv.lineTo(0.32 * u, -hT - 0.08 * u); tv.lineTo(0.32 * u, -hT + 0.08 * u); tv.closePath();
+      fillLight(tv); wash(tv, C.madder, 0.7); inkP(tv, 0.9);
+    }
+  }
+  function drawCradle(u) {
+    const c = rectP(-0.24 * u, -0.18 * u, 0.48 * u, 0.18 * u);
+    fillLight(c); wash(c, C.timber, 0.7);
+    hatchIn(c, -0.24 * u, -0.18 * u, 0.48 * u, 0.18 * u, 0.35, { x: -0.24 * u, y: -0.18 * u, w: 0.48 * u, h: 0.18 * u });
+    inkP(c, 1.2); seg([-0.26 * u, -0.18 * u, 0.26 * u, -0.18 * u], 1.6);
+  }
+  // ---------- counting house ----------
+  function drawHouse(u, bow) {
+    ctx.save(); ctx.translate(0, bow);
+    const g = G.gust, swing = g && g.phase !== 'none' ? g.dir * (0.6 + 0.4 * Math.sin(clock * 9)) : Math.sin(clock * 0.8) * 0.5;
+    // weathervane
+    seg([0, -0.82 * u, 0, -1.12 * u], 1.1);
+    const al = 0.32 * u * swing, vy = -1.04 * u;
+    ctx.beginPath(); ctx.moveTo(-al, vy); ctx.lineTo(al, vy); ctx.moveTo(al, vy); ctx.lineTo(al - sgn(al) * 0.07 * u, vy - 0.05 * u); ctx.moveTo(al, vy); ctx.lineTo(al - sgn(al) * 0.07 * u, vy + 0.05 * u);
+    ctx.moveTo(-al, vy - 0.05 * u); ctx.lineTo(-al + sgn(al) * 0.04 * u, vy); ctx.lineTo(-al, vy + 0.05 * u);
+    ctx.lineWidth = 1.1; ctx.strokeStyle = C.ink; ctx.stroke();
+    seg([-0.06 * u, -0.9 * u, 0.06 * u, -0.9 * u], 0.8);
+    // dome
+    const dm = P2(); dm.moveTo(-0.27 * u, -0.55 * u); dm.bezierCurveTo(-0.27 * u, -0.95 * u, 0.27 * u, -0.95 * u, 0.27 * u, -0.55 * u); dm.closePath();
+    fillLight(dm); wash(dm, C.ochre); hatchIn(dm, 0.06 * u, -0.9 * u, 0.3 * u, 0.4 * u, 0.45);
+    ctx.save(); ctx.clip(dm); seg([0, -0.85 * u, 0, -0.55 * u], 0.7, 0.7); ctx.beginPath(); ctx.ellipse(0, -0.55 * u, 0.14 * u, 0.3 * u, 0, Math.PI, TAU); ctx.lineWidth = 0.7; ctx.stroke(); ctx.restore();
+    inkP(dm, 1.4);
+    // walls
+    const wl = rectP(-0.31 * u, -0.55 * u, 0.62 * u, 0.55 * u);
+    fillLight(wl); hatchIn(wl, 0.14 * u, -0.55 * u, 0.2 * u, 0.55 * u, 0.35);
+    seg([-0.34 * u, -0.55 * u, 0.34 * u, -0.55 * u, -0.31 * u, -0.49 * u, 0.31 * u, -0.49 * u, -0.22 * u, -0.49 * u, -0.22 * u, 0, 0.22 * u, -0.49 * u, 0.22 * u, 0], 0.9);
+    const dr = P2(); dr.moveTo(-0.08 * u, 0); dr.lineTo(-0.08 * u, -0.3 * u); dr.arc(0, -0.3 * u, 0.08 * u, Math.PI, TAU); dr.lineTo(0.08 * u, 0); dr.closePath();
+    ctx.fillStyle = C.ink; ctx.fill(dr);
+    inkP(wl, 1.5);
+    // purse sacks on the porch: one per 100 coins, up to 8
+    const sacks = Math.min(8, Math.floor(G.purse / 100));
+    const spots = [[-0.2, 0], [0.2, 0], [-0.31, 0], [0.31, 0], [-0.255, -0.085], [0.255, -0.085], [-0.4, 0], [0.4, 0]];
+    for (let i = 0; i < sacks; i++) {
+      const sx = spots[i][0] * u, sy = spots[i][1] * u, r = 0.06 * u, sk = P2();
+      sk.moveTo(sx - r, sy); sk.quadraticCurveTo(sx - r * 1.2, sy - r * 1.4, sx - r * 0.3, sy - r * 1.6); sk.lineTo(sx + r * 0.3, sy - r * 1.6); sk.quadraticCurveTo(sx + r * 1.2, sy - r * 1.4, sx + r, sy); sk.closePath();
+      fillLight(sk); wash(sk, C.timber, 0.75); inkP(sk, 0.9); seg([sx - r * 0.35, sy - r * 1.55, sx + r * 0.35, sy - r * 1.55], 1.1);
+    }
+    // coin stacks for the remainder
+    const stacks = Math.min(4, Math.floor((G.purse % 100) / 20) + (G.purse >= 5 ? 1 : 0));
+    for (let i = 0; i < stacks; i++) {
+      const sx = (i % 2 ? 0.15 : -0.15) * u + (i > 1 ? (i % 2 ? 0.05 : -0.05) * u : 0), n = 2 + (i % 3);
+      for (let k = 0; k < n; k++) { ctx.beginPath(); ctx.ellipse(sx, -k * 0.035 * u - 0.02 * u, 0.045 * u, 0.018 * u, 0, 0, TAU); ctx.fillStyle = C.ochre; ctx.fill(); ctx.lineWidth = 0.6; ctx.strokeStyle = C.ink; ctx.stroke(); }
+    }
+    // the strongbox
+    const pulse = G.mode === 'play' && G.purse >= 100 ? 1 + 0.04 * Math.sin(clock * 5) : 1;
+    ctx.save(); ctx.translate(0, 0); ctx.scale(pulse, pulse);
+    const sb = rectP(-0.11 * u, -0.17 * u, 0.22 * u, 0.17 * u);
+    fillLight(sb); wash(sb, C.ochre); hatchIn(sb, 0, -0.17 * u, 0.11 * u, 0.17 * u, 0.5);
+    const lid = P2(); lid.moveTo(-0.11 * u, -0.17 * u); lid.quadraticCurveTo(0, -0.27 * u, 0.11 * u, -0.17 * u); lid.closePath();
+    fillLight(lid); wash(lid, C.ochre); inkP(lid, 1);
+    seg([-0.05 * u, -0.25 * u, -0.05 * u, 0, 0.05 * u, -0.25 * u, 0.05 * u, 0], 1.1);
+    inkP(sb, 1.3);
+    ctx.beginPath(); ctx.arc(0, -0.1 * u, 0.018 * u, 0, TAU); ctx.fillStyle = C.ink; ctx.fill();
+    ctx.restore();
+    ctx.restore();
+  }
+  // ---------- the deck ----------
+  function drawDeck(u, n, bow) {
+    const Lh = (n + 0.5) * u, th = 0.2 * u, ud = 0.22 * u, k = 0.9 * u;
+    // ballast sacks hanging on ropes
+    for (const sx of [-(Lh - 0.7 * u), -1.5 * u, 1.5 * u, Lh - 0.7 * u]) {
+      const sy = th + ud + 0.28 * u + Math.sin(clock * 1.3 + sx) * 1.2;
+      seg([sx, th + ud * 0.6, sx, sy - 0.12 * u], 0.9);
+      const sk = P2(); sk.ellipse(sx, sy, 0.09 * u, 0.12 * u, 0, 0, TAU);
+      fillLight(sk); wash(sk, C.timber, 0.8); hatchIn(sk, sx, sy - 0.12 * u, 0.1 * u, 0.24 * u, 0.45); inkP(sk, 1);
+    }
+    // underside
+    const us = P2(); us.moveTo(-Lh + 0.15 * u, th); us.lineTo(Lh - 0.15 * u, th); us.lineTo(Lh - 0.5 * u, th + ud); us.lineTo(-Lh + 0.5 * u, th + ud); us.closePath();
+    fillLight(us); hatchIn(us, -Lh, th, Lh * 2, ud, 0.55, { x: -Lh, y: th, w: Lh * 2, h: ud });
+    const bm = []; for (let a = -n; a <= n; a++) bm.push(a * u, th, a * u * 0.92, th + ud);
+    seg(bm, 0.8, 0.8); inkP(us, 1.4);
+    // planks with a bow under the counting house
+    const tp = P2(); tp.moveTo(-Lh, 0); tp.lineTo(-k, 0); tp.quadraticCurveTo(0, bow * 2, k, 0); tp.lineTo(Lh, 0); tp.lineTo(Lh, th); tp.lineTo(k, th); tp.quadraticCurveTo(0, th + bow * 2, -k, th); tp.lineTo(-Lh, th); tp.closePath();
+    fillLight(tp); wash(tp, C.timber);
+    ctx.save(); ctx.clip(tp);
+    const gr = [];
+    for (let row = 0; row < 3; row++) {
+      const y = th * (0.28 + row * 0.25);
+      for (let x = -Lh; x < Lh; x += 0.5 * u) { const xo = x + ((row * 0.37) % 0.5) * u; gr.push(xo, y + 0.6 * Math.sin(xo), xo + 0.36 * u, y + 0.6 * Math.sin(xo + 3)); }
+    }
+    seg(gr, 0.6, 0.6);
+    const jn = []; for (let a = -n - 0.5; a <= n + 0.5; a += 0.5) jn.push(a * u, 0, a * u, th);
+    seg(jn, 0.7, 0.7);
+    ctx.restore();
+    inkP(tp, 1.75);
+    // rails at each end
+    const rl = [];
+    for (const s of [-1, 1]) {
+      const x1 = s * (Lh - 0.06 * u), x2 = s * (Lh - 0.5 * u), ry = -0.42 * u;
+      rl.push(x1, 0, x1, ry, x2, 0, x2, ry, x1 + s * 0.03 * u, ry, x2 - s * 0.03 * u, ry);
+      for (let b = 1; b < 4; b++) { const bx = lerp(x2, x1, b / 4); rl.push(bx, 0, bx, ry); }
+    }
+    seg(rl.slice(0, 12), 1.4); seg(rl.slice(12, 24), 0.8); seg(rl.slice(24, 36), 1.4); seg(rl.slice(36), 0.8);
+  }
+
+  // ---------- gasbag ----------
+  function drawBag(arm, p) {
+    const g = bagGeom(arm, p), u = LY.u, f = visFill(p), w = g.w, h = g.h, nk = g.neck;
+    // ropes from the neck to the cradle (they lean with the deck)
+    const cl = toWorld(arm * u - 0.22 * u, -0.18 * u), cr = toWorld(arm * u + 0.22 * u, -0.18 * u);
+    const il = toWorld(arm * u - 0.08 * u, -0.18 * u), ir = toWorld(arm * u + 0.08 * u, -0.18 * u);
+    seg([g.nx - nk * 0.5, g.ny + 3, cl.x, cl.y, g.nx + nk * 0.5, g.ny + 3, cr.x, cr.y, g.nx - nk * 0.2, g.ny + 3, il.x, il.y, g.nx + nk * 0.2, g.ny + 3, ir.x, ir.y], 0.9);
+    ctx.save(); ctx.translate(g.nx, g.ny);
+    const age = clock - p.born;
+    if (age < 0.3) { ctx.beginPath(); const k = age / 0.3; ctx.rect(-w, -k * (h + 30), w * 2, k * (h + 30) + 12); ctx.clip(); washK = 0; }
+    else washK = clamp((age - 0.3) / 0.2, 0, 1);
+    // profile
+    const N = 22, ys = [], hwR = [], hwL = [], dim = Math.max(0, 0.75 - f) * 0.2 * h;
+    const amp = w * 0.04 * Math.pow(1 - f, 1.3) + (f < 0.35 ? w * 0.025 * Math.sin(clock * 15) : 0);
+    for (let i = 0; i <= N; i++) {
+      const t = i / N;
+      const hw = profileHW(t, w, nk);
+      const wr = t > 0.06 && t < 0.95 ? amp * Math.sin(t * 19 + clock * (f < 0.35 ? 9 : 1.2)) : 0;
+      const wl = t > 0.06 && t < 0.95 ? amp * Math.sin(t * 17 + 2 + clock * (f < 0.35 ? 8 : 1)) : 0;
+      ys.push(-h + t * h); hwR.push(Math.max(0, hw + wr)); hwL.push(Math.max(0, hw + wl));
+    }
+    const Y = (i, x) => ys[i] + (i / N < 0.35 ? dim * Math.exp(-((x / (0.22 * w)) ** 2)) * (1 - i / N / 0.35) : 0);
+    const env = P2();
+    for (let i = 0; i <= N; i++) { const x = hwR[i]; i ? env.lineTo(x, Y(i, x)) : env.moveTo(x, Y(i, x)); }
+    for (let i = N; i >= 0; i--) { const x = -hwL[i]; env.lineTo(x, Y(i, x)); }
+    env.closePath();
+    fillLight(env);
+    const mx = (i, k) => (k < 0 ? hwL[i] : hwR[i]) * Math.sin((k * Math.PI) / 8);
+    const tint = f < 0.35 ? C.madder : C.mauve;
+    for (const k of [-4, -2, 0, 2]) {
+      const gp = P2();
+      for (let i = 0; i <= N; i++) { const x = mx(i, k); i ? gp.lineTo(x, Y(i, x)) : gp.moveTo(x, Y(i, x)); }
+      for (let i = N; i >= 0; i--) { const x = mx(i, k + 1); gp.lineTo(x, Y(i, x)); }
+      gp.closePath(); wash(gp, tint);
+    }
+    // shade: hatch the right third, cross-hatch the lower right
+    hatchIn(env, w / 6, -h - 4, w, h + 8, 0.42, { x: w * 0.28, y: -h * 0.55, w, h });
+    // gore meridians
+    ctx.beginPath();
+    for (let k = -3; k <= 3; k++) for (let i = 0; i <= N; i++) { const x = mx(i, k); i ? ctx.lineTo(x, Y(i, x)) : ctx.moveTo(x, Y(i, x)); }
+    ctx.lineWidth = 0.8; ctx.strokeStyle = C.ink; ctx.globalAlpha = 0.85; ctx.stroke(); ctx.globalAlpha = 1;
+    // rope net across the top half
+    const bands = p.lvl === 3 ? [0.14, 0.27, 0.4] : [0.18, 0.36];
+    ctx.save(); ctx.clip(env); ctx.beginPath();
+    for (const b of bands) { const i = Math.round(b * N), yy = ys[i]; ctx.moveTo(-hwL[i], yy); ctx.quadraticCurveTo(0, yy + h * 0.07, hwR[i], yy); }
+    for (let k = -3; k <= 3; k += 2) { const i0 = Math.round(bands[0] * N), i1 = Math.round(bands[bands.length - 1] * N); ctx.moveTo(mx(i0, k), ys[i0]); ctx.lineTo(mx(i1, k + 1), ys[i1] + h * 0.05); ctx.moveTo(mx(i0, k + 1), ys[i0]); ctx.lineTo(mx(i1, k), ys[i1] + h * 0.05); }
+    ctx.lineWidth = 0.7; ctx.globalAlpha = 0.6; ctx.stroke(); ctx.globalAlpha = 1; ctx.restore();
+    inkP(env, 1.9);
+    // valve collar
+    const col = rectP(-nk / 2 - 2, -3, nk + 4, 6);
+    fillLight(col); wash(col, C.ochre); inkP(col, 1.1);
+    // L3 pennant
+    if (p.lvl === 3) {
+      const ty = Y(0, 0); seg([0, ty, 0, ty - 13], 1);
+      const fl = P2(); fl.moveTo(0, ty - 13); fl.quadraticCurveTo(7, ty - 13 + Math.sin(clock * 6) * 2, 14, ty - 10 + Math.sin(clock * 6 + 1) * 2); fl.lineTo(0, ty - 7); fl.closePath();
+      fillLight(fl); wash(fl, C.madder); inkP(fl, 0.9);
+    }
+    washK = 1;
+    ctx.restore();
+  }
+  function drawHoses() {
+    const u = LY.u;
+    for (const a of armsList()) {
+      const p = G.plots[a]; if (!p || p.type !== 'pump') continue;
+      for (const nb of neighbours(a)) {
+        const q = G.plots[nb]; if (!q || q.type !== 'bag') continue;
+        const s = toWorld(a * u + sgn(nb - a) * 0.2 * u, -0.1 * u), g = bagGeom(nb, q), e = { x: g.nx + sgn(a - nb) * g.neck * 0.4, y: g.ny + 2 };
+        const cx = (s.x + e.x) / 2, cy = Math.max(s.y, e.y) + 18;
+        ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.quadraticCurveTo(cx, cy, e.x, e.y);
+        ctx.strokeStyle = C.ink; ctx.lineWidth = 3.2; ctx.stroke(); ctx.strokeStyle = C.light; ctx.lineWidth = 1.6; ctx.stroke();
+        ctx.fillStyle = C.ink;
+        for (let k = 0; k < 3; k++) {
+          const t = (clock * (gustPushing() ? 1.4 : 0.7) + k / 3) % 1, it = 1 - t;
+          const x = it * it * s.x + 2 * it * t * cx + t * t * e.x, y = it * it * s.y + 2 * it * t * cy + t * t * e.y;
+          for (let d = 0; d < 4; d++) ctx.fillRect(x + Math.cos(d * 2.1 + k) * 2.4, y - 2 + Math.sin(d * 2.1 + k) * 2.4, 1.1, 1.1);
+        }
+      }
+    }
+  }
+  function drawPiece(arm, p, u) {
+    ctx.save(); ctx.translate(arm * u, 0);
+    if (Math.abs(G.th) >= 12 && sgn(arm) === sgn(G.th) && G.mode === 'play') ctx.translate(Math.sin(clock * 47 + arm) > 0 ? 1 : -1, 0);
+    const age = clock - p.born;
+    if (p.type !== 'bag' && age < 0.3) { ctx.beginPath(); const k = age / 0.3; ctx.rect(-u, 0.3 * u - k * 2.4 * u, 2 * u, k * 2.4 * u); ctx.clip(); washK = 0; }
+    else washK = clamp((age - 0.3) / 0.2, 0, 1);
+    if (p.type === 'cottage') drawCottage(p.lvl, u);
+    else if (p.type === 'pump') drawPump(p, u);
+    else { washK = 1; drawCradle(u); }
+    washK = 1;
+    ctx.restore();
+  }
+
+  // ---------- scene ----------
+  function drawClouds(list) { for (const c of list) { ctx.globalAlpha = c.a; ctx.drawImage(c.s.c, c.x, c.y, c.s.w, c.s.h); } ctx.globalAlpha = 1; }
+  function drawFog() {
+    const top = LY.fogTop, low = G.mode === 'play' && G.alt < 20;
+    const layer = (y, bw, amp, phase, hatchA, outline) => {
+      const p = P2(); p.moveTo(-20, H + 20); p.lineTo(-20, y);
+      const j0 = Math.floor((phase - 20) / bw) - 1;
+      p.lineTo(j0 * bw - phase, y);
+      for (let j = j0; j * bw - phase < W + bw; j++) {
+        const x = j * bw - phase, hh = amp * (0.65 + 0.35 * Math.sin(j * 1.7) + 0.12 * Math.sin(clock * 0.9 + j));
+        p.bezierCurveTo(x + bw * 0.04, y - hh * 1.35, x + bw * 0.96, y - hh * 1.35, x + bw, y);
+      }
+      p.lineTo(W + 20, H + 20); p.closePath();
+      fillLight(p, C.fog);
+      ctx.save(); ctx.clip(p);
+      ctx.globalAlpha = hatchA; ctx.fillStyle = patA; ctx.fillRect(0, y - amp * 2, W, H);
+      ctx.globalAlpha = hatchA * 0.85; ctx.fillStyle = patB; ctx.fillRect(0, H - H * 0.07, W, H * 0.07);
+      ctx.globalAlpha = 0.55; ctx.beginPath();
+      for (let j = j0; j * bw - phase < W + bw; j++) { const x = j * bw - phase; ctx.moveTo(x + bw * 0.25, y + 7); ctx.quadraticCurveTo(x + bw * 0.5, y + 1, x + bw * 0.78, y + 7); }
+      ctx.lineWidth = 0.8; ctx.strokeStyle = C.ink; ctx.stroke();
+      ctx.restore(); ctx.globalAlpha = 1;
+      if (outline) { ctx.lineWidth = 1.4; ctx.strokeStyle = low ? C.madder : C.ink; ctx.stroke(p); }
+    };
+    layer(top - 12, 64, 12, clock * 5 + 30, 0.28, true);
+    layer(top, 48, 14, clock * 11, 0.45, true);
+  }
+  function drawParts() {
+    for (const p of parts) {
+      if (p.k === 'puff') {
+        const k = 1 - p.life / p.max, r = lerp(p.r0, p.r1, k);
+        ctx.globalAlpha = Math.max(0, (p.life / p.max) * 0.85); ctx.fillStyle = p.col;
+        for (let d = 0; d < 11; d++) { const a = p.seed + d * 2.39996, q = r * Math.sqrt(((d * 0.618) % 1) * 0.85 + 0.15); ctx.fillRect(p.x + Math.cos(a) * q, p.y + Math.sin(a) * q * 0.8, 1.2, 1.2); }
+      } else if (p.k === 'glint') {
+        if (p.t < 0) continue;
+        const t = p.t / p.dur, it = 1 - t, cx = (p.ax + p.bx) / 2, cy = Math.min(p.ay, p.by) - 26;
+        const x = it * it * p.ax + 2 * it * t * cx + t * t * p.bx, y = it * it * p.ay + 2 * it * t * cy + t * t * p.by;
+        ctx.globalAlpha = 1; coinGlyph(x, y, 2.4);
+      } else if (p.k === 'coin') {
+        ctx.globalAlpha = 1; const sx = Math.abs(Math.cos(p.spin)) * 3.4 + 0.6;
+        ctx.beginPath(); ctx.ellipse(p.x, p.y, sx, 3.4, 0, 0, TAU); ctx.fillStyle = C.ochre; ctx.fill(); ctx.lineWidth = 0.9; ctx.strokeStyle = C.ink; ctx.stroke();
+      } else if (p.k === 'streak') {
+        const a = Math.min(1, p.life / p.max * 2.2) * 0.75, tail = p.x - p.dir * p.len;
+        ctx.globalAlpha = a; ctx.strokeStyle = C.ink;
+        ctx.beginPath(); ctx.moveTo(tail, p.y + 2); ctx.quadraticCurveTo((tail + p.x) / 2, p.y - 3, p.x, p.y); ctx.lineWidth = 0.7; ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(p.x - p.dir * p.len * 0.4, p.y - 1.2); ctx.quadraticCurveTo(p.x - p.dir * p.len * 0.15, p.y - 1.4, p.x, p.y); ctx.lineWidth = 1.6; ctx.stroke();
+        ctx.beginPath(); ctx.arc(p.x + p.dir * 3, p.y - 4, 4, p.dir > 0 ? Math.PI / 2 : Math.PI / 2, p.dir > 0 ? Math.PI * 2 : Math.PI * 1.0, p.dir < 0); ctx.lineWidth = 0.8; ctx.stroke();
+      } else if (p.k === 'rain') {
+        ctx.globalAlpha = 0.75; ctx.strokeStyle = C.ink; ctx.lineWidth = 0.9;
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.03, p.y - 9); ctx.stroke();
+      } else if (p.k === 'splash') {
+        const k = 1 - p.life / p.max; ctx.globalAlpha = (1 - k) * 0.8; ctx.strokeStyle = C.ink; ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 0; i < p.n; i++) { const a = -Math.PI * (0.15 + 0.7 * (i / Math.max(1, p.n - 1))), r = 4 + k * 16 + (i % 2) * 4; ctx.moveTo(p.x + Math.cos(a) * r * 0.5, p.y + Math.sin(a) * r * 0.5); ctx.lineTo(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r * 0.9 + k * k * 10); }
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawFallers() {
+    for (const f of fallers) {
+      ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.rot);
+      if (f.p.type === 'cottage') drawCottage(f.p.lvl, LY.u); else drawPump(f.p, LY.u);
+      ctx.restore();
+    }
+  }
+  function drawRain() {
+    const r = G.rain; if (!r || !r.on) return;
+    const cx = LY.dcx + r.x * LY.u, cy = LY.dy - LY.gap - 0.17 * H * G.sc - 12;
+    const fade = Math.min(1, r.pt / 0.8, (8 - r.pt) / 0.8);
+    const w = Math.max(2.4 * LY.u, 110), hh = w * (rainSpr.h / rainSpr.w);
+    ctx.globalAlpha = 0.95 * fade; ctx.drawImage(rainSpr.c, cx - w / 2, cy - hh * 0.75, w, hh); ctx.globalAlpha = 1;
+  }
+  function drawDeckScene() {
+    const u = LY.u, n = LY.n, bow = bowPx();
+    ctx.save(); ctx.translate(LY.dcx, LY.dy); ctx.rotate(LY.thR);
+    if (G.wing && clock - G.wingBorn < 0.4) washK = clamp((clock - G.wingBorn) / 0.4, 0, 1);
+    drawDeck(u, n, bow); washK = 1;
+    // plots: empty markers and the selection
+    for (const a of armsList()) {
+      const p = G.plots[a], x = a * u;
+      if (G.sel === a && G.mode === 'play') {
+        const s = rectP(x - 0.47 * u, -1.95 * u, 0.94 * u, 1.95 * u);
+        ctx.globalAlpha = 0.16; ctx.fillStyle = C.mauve; ctx.fill(s); ctx.globalAlpha = 1;
+        const b = 0.12 * u;
+        ctx.strokeStyle = C.mauve; ctx.lineWidth = 1.6; ctx.beginPath();
+        ctx.moveTo(x - 0.47 * u, -1.95 * u + b); ctx.lineTo(x - 0.47 * u, -1.95 * u); ctx.lineTo(x - 0.47 * u + b, -1.95 * u);
+        ctx.moveTo(x + 0.47 * u - b, -1.95 * u); ctx.lineTo(x + 0.47 * u, -1.95 * u); ctx.lineTo(x + 0.47 * u, -1.95 * u + b);
+        ctx.stroke();
+      }
+      if (!p) {
+        // an engraved surveyor's stake and a dashed footprint: build here
+        const fw = 0.3 * u, fh = 0.46 * u, k = G.mode === 'play' ? 0.7 + 0.3 * Math.sin(clock * 2.4 + a) : 0.55;
+        ctx.save(); ctx.globalAlpha = k; ctx.setLineDash([3, 2.5]);
+        const fp = P2(); fp.moveTo(x - fw, 0); fp.lineTo(x - fw, -fh); fp.lineTo(x, -fh - 0.26 * u); fp.lineTo(x + fw, -fh); fp.lineTo(x + fw, 0);
+        ctx.lineWidth = 1; ctx.strokeStyle = C.ink; ctx.stroke(fp); ctx.setLineDash([]);
+        const pl = 0.1 * u, py = -0.3 * u;
+        seg([x - pl, py, x + pl, py, x, py - pl, x, py + pl], 1.5);
+        ctx.restore();
+      }
+    }
+    drawHouse(u, bow);
+    for (const a of armsList()) { const p = G.plots[a]; if (p) drawPiece(a, p, u); }
+    ctx.restore();
+  }
+  function drawSwirl() {
+    if (G.mode !== 'over') return;
+    const k = clamp(G.failT / 1.2, 0, 1), cx = LY.dcx, cy = LY.fogTop + 6;
+    ctx.save(); ctx.globalAlpha = 0.75 * Math.min(1, G.failT * 2); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.1;
+    for (let s = 0; s < 3; s++) {
+      ctx.beginPath();
+      const rot = clock * 1.6 + s * 2.1, R = (30 + 70 * k) * (1 - s * 0.22);
+      for (let i = 0; i <= 60; i++) { const t = i / 60, a = rot + t * TAU * 1.6, r = R * t; const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r * 0.3; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ---------- HUD ----------
+  function ribbon(cx, cy, w, h, fillCol, fillA) {
+    const fk = h * 0.55, hw = w / 2, q = P2();
+    q.moveTo(cx - hw, cy - h / 2); q.lineTo(cx + hw, cy - h / 2); q.lineTo(cx + hw + fk, cy - h / 2 + 2); q.lineTo(cx + hw + fk * 0.55, cy + 1); q.lineTo(cx + hw + fk, cy + h / 2 + 2);
+    q.lineTo(cx + hw, cy + h / 2); q.lineTo(cx - hw, cy + h / 2); q.lineTo(cx - hw - fk, cy + h / 2 + 2); q.lineTo(cx - hw - fk * 0.55, cy + 1); q.lineTo(cx - hw - fk, cy - h / 2 + 2); q.closePath();
+    fillLight(q); if (fillCol) wash(q, fillCol, fillA || 0.85);
+    inkP(q, 1.2);
+    seg([cx - hw, cy - h / 2, cx - hw, cy + h / 2, cx + hw, cy - h / 2, cx + hw, cy + h / 2], 0.9, 0.7);
+    return q;
+  }
+  function drawHUD() {
+    const top = safeTop;
+    if (G.mode === 'play' || G.mode === 'paused' || G.mode === 'over') {
+      txt(fmt(G.fortune), W / 2, top + 44, 34, { track: 0.06 });
+      txt('Best ' + fmt(Math.max(G.best, G.mode === 'over' ? 0 : 0)), W / 2, top + 60, 10.5, { track: 0.16 });
+      // purse ribbon
+      const st = (G.purse / COIN_PER_STONE).toFixed(1);
+      const label = 'Purse ' + fmt(G.purse) + ' · ' + st + ' st';
+      ctx.font = '12px ' + CAPS; const lw = Math.max(120, label.length * 9.6);
+      ribbon(W / 2, top + 80, lw, 19, null);
+      coinGlyph(W / 2 - lw / 2 + 11, top + 80, 4.2);
+      txt(label, W / 2 + 6, top + 84.5, 12, { col: C.mauve, track: 0.1 });
+      drawAltimeter(W - 42, top + 46, 29);
+      drawTilt(36, top + 84);
+    }
+  }
+  function drawAltimeter(cx, cy, r) {
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.fillStyle = C.light; ctx.fill();
+    ctx.save(); ctx.clip(); ctx.globalAlpha = 0.3; ctx.fillStyle = patA; ctx.fillRect(cx, cy - r, r, r * 2); ctx.restore();
+    ctx.lineWidth = 1.8; ctx.strokeStyle = C.ink; ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, r - 3.5, 0, TAU); ctx.lineWidth = 0.8; ctx.stroke();
+    const a0 = Math.PI * 0.75, span = Math.PI * 1.5;
+    for (let m = 0; m <= 150; m += 10) {
+      const a = a0 + span * (m / 150), big = m % 50 === 0, r1 = r - 4, r2 = r - (big ? 10 : 7);
+      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1); ctx.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+      ctx.lineWidth = big ? 1.2 : 0.7; ctx.strokeStyle = m < 20 ? C.madder : C.ink; ctx.stroke();
+    }
+    ctx.font = '6.5px ' + CAPS; ctx.fillStyle = C.ink; ctx.textAlign = 'center';
+    for (const m of [0, 50, 100, 150]) { const a = a0 + span * (m / 150); ctx.fillText(String(m), cx + Math.cos(a) * (r - 14.5), cy + Math.sin(a) * (r - 14.5) + 2.5); }
+    const alt = Math.max(0, G.alt), na = a0 + span * clamp(alt / 150, 0, 1.02), low = alt < 20;
+    ctx.beginPath(); ctx.moveTo(cx - Math.cos(na) * 5, cy - Math.sin(na) * 5); ctx.lineTo(cx + Math.cos(na) * (r - 6), cy + Math.sin(na) * (r - 6));
+    ctx.lineWidth = 1.6; ctx.strokeStyle = low ? C.madder : C.ink; ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, 2.4, 0, TAU); ctx.fillStyle = low ? C.madder : C.ink; ctx.fill();
+    ctx.restore();
+    txt(Math.round(alt) + ' m', cx, cy + r + 13, 11, { col: low ? C.madder : C.ink, track: 0.1 });
+    // climb or sink arrow
+    const v = G.mode === 'play' ? G.v : -3;
+    if (Math.abs(v) > 0.25) {
+      const ax = cx - r - 8, ay = cy + 2, d = v > 0 ? -1 : 1;
+      ctx.beginPath(); ctx.moveTo(ax, ay - d * 7); ctx.lineTo(ax - 4, ay - d * 1); ctx.lineTo(ax + 4, ay - d * 1); ctx.closePath();
+      ctx.fillStyle = v < -1 ? C.madder : C.ink; ctx.fill();
+    }
+  }
+  function drawTilt(cx, cy) {
+    const r = 17, alarm = Math.abs(G.th) >= 12, col = alarm ? C.madder : C.ink;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, r, Math.PI * 1.05, Math.PI * 1.95); ctx.lineWidth = 1.2; ctx.strokeStyle = C.ink; ctx.stroke();
+    for (const d of [-30, -18, -12, 0, 12, 18, 30]) {
+      const a = -Math.PI / 2 + d * D2R;
+      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); ctx.lineTo(cx + Math.cos(a) * (r - (d === 0 ? 6 : 4)), cy + Math.sin(a) * (r - (d === 0 ? 6 : 4)));
+      ctx.lineWidth = d === 0 ? 1.2 : 0.8; ctx.strokeStyle = Math.abs(d) >= 18 ? C.madder : C.ink; ctx.stroke();
+    }
+    const a = -Math.PI / 2 + clamp(G.th, -32, 32) * D2R;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * (r + 3), cy + Math.sin(a) * (r + 3)); ctx.lineWidth = 1.6; ctx.strokeStyle = col; ctx.stroke();
+    // a little deck bar that tilts with the town
+    ctx.translate(cx, cy + 4); ctx.rotate(G.th * D2R);
+    ctx.fillStyle = alarm ? C.madder : C.timber; ctx.fillRect(-11, -1.5, 22, 3); ctx.lineWidth = 0.8; ctx.strokeStyle = C.ink; ctx.strokeRect(-11, -1.5, 22, 3);
+    ctx.restore();
+    txt('Tilt', cx, cy + 16, 8, { col, track: 0.2 });
+  }
+
+  // ---------- build tray ----------
+  function chipIcon(kind, x, y, s, ok) {
+    ctx.save(); ctx.translate(x, y);
+    if (kind === 'cottage') { ctx.scale(0.62, 0.62); drawCottage(1, s); }
+    else if (kind === 'pump') { ctx.scale(0.5, 0.5); drawPump({ lvl: 1, sail: clock * 1.5 }, s); }
+    else if (kind === 'bag') {
+      const e = P2(); e.moveTo(0, 0); e.bezierCurveTo(-s * 0.5, -s * 0.28, -s * 0.42, -s * 0.95, 0, -s * 0.95); e.bezierCurveTo(s * 0.42, -s * 0.95, s * 0.5, -s * 0.28, 0, 0); e.closePath();
+      fillLight(e); const g1 = P2(); g1.moveTo(0, 0); g1.bezierCurveTo(-s * 0.3, -s * 0.3, -s * 0.22, -s * 0.95, 0, -s * 0.95); g1.closePath(); wash(g1, C.mauve);
+      const g2 = P2(); g2.moveTo(0, 0); g2.bezierCurveTo(s * 0.18, -s * 0.3, s * 0.24, -s * 0.95, 0, -s * 0.95); g2.bezierCurveTo(s * 0.42, -s * 0.95, s * 0.5, -s * 0.28, 0, 0); wash(g2, C.mauve);
+      inkP(e, 1.2); const c = rectP(-3, -1, 6, 3); wash(c, C.ochre); inkP(c, 0.8);
+    } else if (kind === 'up') {
+      ctx.beginPath(); ctx.moveTo(0, -s * 0.85); ctx.lineTo(s * 0.32, -s * 0.45); ctx.lineTo(s * 0.12, -s * 0.45); ctx.lineTo(s * 0.12, 0); ctx.lineTo(-s * 0.12, 0); ctx.lineTo(-s * 0.12, -s * 0.45); ctx.lineTo(-s * 0.32, -s * 0.45); ctx.closePath();
+      ctx.fillStyle = C.light; ctx.fill(); ctx.save(); ctx.translate(1.5, 1.5); ctx.globalAlpha = 0.85; ctx.fillStyle = C.mauve; ctx.fill(); ctx.restore(); ctx.lineWidth = 1.2; ctx.strokeStyle = C.ink; ctx.stroke();
+    } else if (kind === 'down') {
+      ctx.beginPath(); ctx.moveTo(-s * 0.32, -s * 0.8); ctx.lineTo(s * 0.32, -s * 0.16); ctx.moveTo(s * 0.32, -s * 0.8); ctx.lineTo(-s * 0.32, -s * 0.16);
+      ctx.lineWidth = 2.4; ctx.strokeStyle = C.madder; ctx.stroke(); ctx.lineWidth = 0.8; ctx.strokeStyle = C.ink; ctx.stroke();
+      seg([-s * 0.42, 0, s * 0.42, 0], 1.4);
+    } else if (kind === 'wing') {
+      const p = rectP(-s * 0.48, -s * 0.22, s * 0.96, s * 0.18); fillLight(p); wash(p, C.timber); inkP(p, 1.1);
+      seg([-s * 0.48, -s * 0.5, -s * 0.48, -s * 0.22, s * 0.48, -s * 0.5, s * 0.48, -s * 0.22, -s * 0.62, -s * 0.13, -s * 0.48, -s * 0.13, s * 0.62, -s * 0.13, s * 0.48, -s * 0.13], 1.1);
+    }
+    ctx.restore();
+  }
+  function drawTray() {
+    if (G.mode !== 'play' || G.sel === null) return;
+    const arm = G.sel, p = G.plots[arm], list = chips();
+    const y0 = LY.trayTop, y1 = H, u = LY.u;
+    // pointer line up to the selected plot
+    const pt = toWorld(arm * u, 0.45 * u);
+    ctx.beginPath(); ctx.moveTo(pt.x, y0); ctx.lineTo(pt.x, pt.y + 2); ctx.lineWidth = 1; ctx.strokeStyle = C.ink; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(pt.x, pt.y - 1); ctx.lineTo(pt.x - 3.5, pt.y + 5); ctx.lineTo(pt.x + 3.5, pt.y + 5); ctx.closePath(); ctx.fillStyle = C.ink; ctx.fill();
+    // panel
+    const panel = rectP(6, y0, W - 12, y1 - y0 + 10);
+    fillLight(panel); inkP(panel, 1.4);
+    seg([10, y0 + 3.5, W - 10, y0 + 3.5], 0.7);
+    let head;
+    if (!p) head = 'An empty plot. What shall we build?';
+    else if (p.type === 'cottage') head = 'Cottage, level ' + p.lvl + ' · earns ' + INC[p.lvl - 1] + ' a sec · weighs ' + WT.cottage[p.lvl - 1] + ' st';
+    else if (p.type === 'bag') head = 'Gasbag, level ' + p.lvl + ' · lifts up to ' + CAP[p.lvl - 1] + ' st · ' + Math.round(p.fill * 100) + '% full';
+    else head = 'Wind pump, level ' + p.lvl + ' · fills its neighbours ' + PUMPR[p.lvl - 1] * 100 + '% a sec';
+    txt(head, W / 2, y0 + 18, 12.5, { ital: true });
+    for (const c of list) {
+      ctx.save();
+      if (!c.ok) ctx.globalAlpha = 0.42;
+      const r = rectP(c.x, c.y, c.w, c.h);
+      fillLight(r);
+      if (c.ok) wash(r, C.mauve, c.k === 'down' ? 0.08 : 0.2);
+      inkP(r, 1.2);
+      ctx.strokeStyle = C.ink; ctx.lineWidth = 0.6; ctx.strokeRect(c.x + 2.5, c.y + 2.5, c.w - 5, c.h - 5);
+      const ga = ctx.globalAlpha;
+      chipIcon(c.icon, c.x + 17, c.y + c.h * 0.5 + 11, 24, c.ok);
+      ctx.globalAlpha = ga;
+      const tx = c.x + 33;
+      txt(c.label, tx, c.y + 16, 10.5, { align: 'left', track: 0.08, col: c.k === 'down' ? C.madder : C.ink });
+      txt(c.sub, tx, c.y + 29, 10, { ital: true, align: 'left' });
+      if (c.k !== 'down') { coinGlyph(tx + 4, c.y + c.h - 11.5, 4); txt(fmt(c.cost), tx + 12, c.y + c.h - 7.5, 12, { align: 'left', track: 0.06 }); }
+      else txt('free', tx, c.y + c.h - 7.5, 10, { ital: true, align: 'left' });
+      ctx.restore();
+    }
+  }
+
+  // ---------- cards ----------
+  function card(x, y, w, h, headY, headH) {
+    const r = rectP(x, y, w, h);
+    ctx.save(); ctx.translate(4, 5); ctx.globalAlpha = 0.35; ctx.fillStyle = patA; ctx.fill(r); ctx.restore();
+    fillLight(r);
+    if (headH) wash(rectP(x + 14, headY, w - 28, headH), C.mauve, 0.55);
+    inkP(r, 1.2);
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 1.4; ctx.strokeRect(x + 8, y + 8, w - 16, h - 16);
+    ctx.lineWidth = 0.7; ctx.strokeRect(x + 11.5, y + 11.5, w - 23, h - 23);
+    for (const [fx, fy] of [[x + 20, y + 20], [x + w - 20, y + 20], [x + 20, y + h - 20], [x + w - 20, y + h - 20]]) fleuron(fx, fy, 6, Math.PI / 4);
+  }
+  function rule(cx, y, w) { seg([cx - w / 2, y, cx - 6, y, cx + 6, y, cx + w / 2, y], 0.8); ctx.save(); ctx.translate(cx, y); ctx.rotate(Math.PI / 4); ctx.fillStyle = C.ink; ctx.fillRect(-2.5, -2.5, 5, 5); ctx.restore(); }
+  function seal(x, y, r, k) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(-0.22); const s = k < 1 ? 1.8 - 0.8 * (1 - Math.pow(1 - k, 3)) : 1; ctx.scale(s, s); ctx.globalAlpha = Math.min(1, k * 3);
+    const p = P2(); for (let i = 0; i <= 48; i++) { const a = (i / 48) * TAU, q = r * (1 + 0.06 * Math.sin(a * 11) + 0.03 * Math.sin(a * 5)); i ? p.lineTo(Math.cos(a) * q, Math.sin(a) * q) : p.moveTo(q, 0); }
+    p.closePath(); ctx.fillStyle = C.mauve; ctx.fill(p); inkP(p, 1);
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.72, 0, TAU); ctx.strokeStyle = C.light; ctx.lineWidth = 1; ctx.stroke();
+    ctx.globalAlpha *= 0.35; ctx.fillStyle = patA; ctx.fill(p); ctx.globalAlpha = Math.min(1, k * 3);
+    txt('New', 0, -3, 9, { col: C.light, track: 0.18 }); txt('Best', 0, 9, 11, { col: C.light, track: 0.18 });
+    ctx.restore();
+  }
+  function drawOver() {
+    const k = clamp((G.mt - 0.45) / 0.35, 0, 1); if (k <= 0) return;
+    const cw = Math.min(320, W - 36), ch = 384, x = (W - cw) / 2, y = Math.max(LY.hudBot - 6, H * 0.5 - ch / 2 - 30) + (1 - k) * 30;
+    ctx.save(); ctx.globalAlpha = k;
+    card(x, y, cw, ch, y + 30, 40);
+    const cx = W / 2;
+    txt('Lost to the fog', cx, y + 57, 21, { track: 0.12 });
+    txt('Fortune', cx, y + 94, 11, { track: 0.24 });
+    txt(fmt(G.score), cx, y + 132, 40, { track: 0.05 });
+    txt('Best ' + fmt(G.best), cx, y + 152, 11.5, { track: 0.16 });
+    rule(cx, y + 170, cw - 80);
+    const rows = [['Time aloft', Math.floor(G.t / 60) + ':' + String(Math.floor(G.t % 60)).padStart(2, '0')], ['Top altitude', Math.round(G.topAlt) + ' m'], ['Biggest town', G.maxPop + ' souls'], ['Lost overboard', G.lost + (G.lost === 1 ? ' building' : ' buildings')]];
+    rows.forEach((r, i) => {
+      const ry = y + 196 + i * 25;
+      txt(r[0], x + 34, ry, 14, { ital: true, align: 'left' });
+      txt(r[1], x + cw - 34, ry, 12.5, { align: 'right', track: 0.08 });
+      ctx.save(); ctx.setLineDash([1, 3]); seg([x + 40 + ctx.measureText(r[0]).width * 0, ry + 5, x + cw - 34, ry + 5], 0.5, 0.35); ctx.restore();
+    });
+    rule(cx, y + 300, cw - 80);
+    if (G.mt > 0.8) { ctx.globalAlpha = k * (0.6 + 0.4 * Math.sin(clock * 3.5)); txt('Tap to ascend again', cx, y + 336, 19, { ital: true }); ctx.globalAlpha = k; }
+    if (G.newBest) seal(x + cw - 44, y + 108, 26, clamp((G.mt - 0.75) / 0.25, 0, 1));
+    ctx.restore();
+    if (G.newBest && !G.sealSound && G.mt > 0.75) { G.sealSound = true; sfx.seal(); }
+  }
+  function drawTitle() {
+    const top = safeTop, by = top + Math.max(92, H * 0.115), bw = Math.min(330, W - 70);
+    // engraved ribbon banner
+    const q = ribbon(W / 2, by, bw, 50, C.mauve, 0.5);
+    ctx.save(); ctx.clip(q); ctx.globalAlpha = 0.25; ctx.fillStyle = patA; ctx.fillRect(W / 2 + bw * 0.2, by - 30, bw, 60); ctx.restore();
+    seg([W / 2 - bw / 2 + 8, by - 19, W / 2 + bw / 2 - 8, by - 19, W / 2 - bw / 2 + 8, by + 19, W / 2 + bw / 2 - 8, by + 19], 0.7, 0.8);
+    txt('Billowby', W / 2, by + 12, Math.min(36, bw / 8.2), { track: 0.24 });
+    txt('a floating town above the fog', W / 2, by + 50, 16, { ital: true });
+    const hy = by + 84;
+    fleuron(W / 2, hy - 6, 5, Math.PI / 4);
+    const lines = ['Tap the gasbags to pump them plump.', 'Tap the deck to build and upgrade.', 'Every coin you hoard weighs the town down.'];
+    lines.forEach((l, i) => txt(l, W / 2, hy + 18 + i * 20, 14, { ital: true }));
+    const ty = Math.min(LY.dy + 0.13 * H, LY.fogTop - 34);
+    ctx.globalAlpha = 0.65 + 0.35 * Math.sin(clock * 3); txt('Tap to ascend', W / 2, ty, 24, { ital: true }); ctx.globalAlpha = 1;
+    if (G.best > 0) txt('Best fortune ' + fmt(G.best), W / 2, ty + 22, 11, { track: 0.18 });
+  }
+  function drawPaused() {
+    const cw = Math.min(260, W - 60), ch = 130, x = (W - cw) / 2, y = Math.max(LY.hudBot + 24, H * 0.2);
+    card(x, y, cw, ch, y + 26, 36);
+    txt('Paused', W / 2, y + 52, 20, { track: 0.2 });
+    txt('Tap to carry on', W / 2, y + 92, 17, { ital: true });
+  }
+  function drawRings() {
+    for (const r of rings) {
+      const a = clock - r.t, k = a / 0.45, rad = 18 * (0.75 + 0.25 * Math.min(1, a / 0.1));
+      ctx.globalAlpha = Math.max(0, 1 - k) * 0.6;
+      ctx.beginPath(); ctx.arc(r.x, r.y, rad, 0, TAU); ctx.fillStyle = C.light; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = C.ink; ctx.stroke();
+      ctx.beginPath(); ctx.arc(r.x, r.y, rad - 4, 0, TAU); ctx.lineWidth = 0.7; ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function draw() {
+    layout();
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.drawImage(bg, 0, 0, W, H);
+    ctx.save();
+    if (G.shake > 0) ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+    drawClouds(cloudsFar);
+    drawClouds(cloudsNear);
+    drawRain();
+    for (const a of armsList()) { const p = G.plots[a]; if (p && p.type === 'bag') drawBag(a, p); }
+    drawHoses();
+    drawDeckScene();
+    drawParts();
+    drawFallers();
+    drawFog();
+    drawSwirl();
+    ctx.restore();
+    drawTray();
+    drawHUD();
+    if (G.mode === 'title') drawTitle();
+    if (G.mode === 'over') drawOver();
+    if (G.mode === 'paused') drawPaused();
+    drawRings();
+  }
+
+  // ---------- input ----------
+  cv.addEventListener('pointerdown', (e) => { e.preventDefault(); unlockAudio(); if (D.on && G.mode === 'play') return; handleTap(e.clientX, e.clientY); });
+  kit.onPause(() => { if (G.mode === 'play') G.mode = 'paused'; });
+
+  // ---------- loop ----------
+  freshTown(); layout();
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+    if (G.mode !== 'paused') update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // ---------- test hook (scripts/playtest.mjs, scripts/shoot.mjs) ----------
+  window.__game = {
+    state: () => ({
+      mode: G.mode, score: Math.floor(G.mode === 'over' ? G.score : G.fortune), best: G.best, t: +G.t.toFixed(1), alt: +G.alt.toFixed(1),
+      pumps: G.pumps | 0, tosses: G.tosses | 0, tilt: +G.th.toFixed(1), purse: Math.floor(G.purse), lost: G.lost, pop: population(), wing: G.wing,
+      town: armsList().map((a) => (G.plots[a] ? G.plots[a].type[0] + G.plots[a].lvl + (G.plots[a].type === 'bag' ? '@' + Math.round(G.plots[a].fill * 100) : '') : '.')).join(' ')
+    }),
+    demo: (on) => {
+      D.on = !!on;
+      // store shots: a fresh demo run fast-forwards 4 minutes of autopilot so the town has grown
+      if (D.on && (G.mode === 'title' || G.mode === 'over')) { startRun(); window.__game.sim(240); }
+      else if (D.on && G.mode === 'play' && G.t < 5) window.__game.sim(240);
+      if (D.on && G.mode === 'paused') G.mode = 'play';
+      if (!D.on) D.queue = [];
+    },
+    at: (arm) => plotPoint(arm),
+    // fast-forward for tuning; any=true keeps stepping through title/over too
+    sim: (sec, any) => { muted = true; const n = Math.round(sec * 60); for (let i = 0; i < n && (any || G.mode === 'play'); i++) update(1 / 60); muted = false; return window.__game.state(); }
+  };
+})();
+</script>
+</body>
+</html>

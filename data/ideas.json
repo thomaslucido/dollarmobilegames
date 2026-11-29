@@ -118,5 +118,15 @@
     "slug": "whirlwhelk",
     "status": "built",
     "why": "Tile-matching not in last 6 games; idle builder skipped because sow-far is within the last 6. No grid, no swaps, no levels: radial gravity is the twist."
+  },
+  {
+    "date": "2026-11-28",
+    "trend": "idle tap-to-upgrade builder",
+    "evidence": "Directional only (data/trends/ empty): Sensor Tower / AppMagic Oct 2026 worldwide and H1 2026 genre reports; see data/scout/2026-11-28.md.",
+    "concept": "A Victorian village on a raft hung under hot gasbags above a fog sea. Cottages earn coins, you buy cottages, gasbags and wind pumps, and tap sagging bags to pump them. Coins have weight, so hoarding sinks the town; uneven building tilts the deck and slides houses off. Toss half the purse overboard in a pinch.",
+    "name": "Billowby",
+    "slug": "billowby",
+    "status": "built",
+    "why": "QA PASS first round; validate and playtest clean. Idle builder last used by Sow Far, outside the last 6. Engraved sepia-on-parchment look is new for the studio. Builder raised the leak curve so random play ends inside the playtest window; orchestrator made demo() fast-forward 4 minutes so store shots show a grown town."
   }
 ]
