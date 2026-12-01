@@ -128,5 +128,15 @@
     "slug": "billowby",
     "status": "built",
     "why": "QA PASS first round; validate and playtest clean. Idle builder last used by Sow Far, outside the last 6. Engraved sepia-on-parchment look is new for the studio. Builder raised the leak curve so random play ends inside the playtest window; orchestrator made demo() fast-forward 4 minutes so store shots show a grown town."
+  },
+  {
+    "date": "2026-11-30",
+    "trend": "flow / conveyor hybrid-casual puzzle",
+    "evidence": "Directional only (data/trends/ empty): AppMagic Q3 2026 hybrid-casual report, 6 of top 10 hybrid-casual puzzles are flow/conveyor games. See data/scout/2026-11-30.md.",
+    "concept": "A hopper pours a never-ending paint stream down three tipping chutes to four spouts over a belt of white geometric vessels. Tap a chute to tip it and fill each shape to its line before it rides off. Every missed drop lands in a drip tray; the run ends when the tray runs over. Shape profiles change how fast the level climbs.",
+    "name": "Brimtilt",
+    "slug": "brimtilt",
+    "status": "built",
+    "why": "QA PASS first round (validate OK, playtest 3/3). Flow puzzle not in the last 6 genres; verb is tip-a-chute, not drawing (Wickwalk) or sorting (Griddlewise). Flat modernist poster look on mustard with monospace type is new for the studio. Builder widened narrow-mouth shapes, sped up paint physics and retuned the tray so the design was winnable."
   }
 ]

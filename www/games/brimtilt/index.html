@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Brimtilt</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#e9ad2b;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block}
+  #safe{position:fixed;left:0;top:0;width:0;height:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);visibility:hidden;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="safe"></div>
+<canvas id="c"></canvas>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  const kit = GameKit.init({ slug: 'brimtilt', backColor: '#f4efe4' });
+  const cv = document.getElementById('c');
+  const safeEl = document.getElementById('safe');
+
+  // ---------- palette and type ----------
+  const INK = '#1b1a1f', PAPER = '#f4efe4', BAND = '#e3dccd', GROUND = '#e9ad2b', GROUND2 = '#dd9d1c';
+  const SHADOW = '#c48a14', BELT = '#2c2a27', DASH = '#4a4741';
+  const PAINT = ['#3b34e0', '#e2401f', '#0e8a6d'];
+  const ULTRA = PAINT[0], VERM = PAINT[1];
+  const FONT = 'Menlo, "SF Mono", "Roboto Mono", Consolas, "Courier New", monospace';
+
+  // ---------- rules ----------
+  const TILT = 20 * Math.PI / 180, COS = Math.cos(TILT), SIN = Math.sin(TILT);
+  const STEP = 1 / 120;                       // fixed simulation step
+  const SP = [0.26 - 0.13 * COS, 0.26 + 0.13 * COS, 0.74 - 0.13 * COS, 0.74 + 0.13 * COS]; // spout x (W units)
+  // tuned with autopilot runs (see DESIGN.md build notes): tray 1.4 cups, drain 0.04 cups/s, perfect sponge 0.2 cups
+  const TRAY_CAP = 1.4, TRAY_DRAIN = 0.04, SPONGE = 0.2, LINE = 0.80;
+  const flowAt = (t) => Math.min(0.42, 0.25 + 0.0007 * t) + (t > 240 ? 0.0002 * (t - 240) : 0);
+  const beltAt = (t) => Math.min(0.20, 0.14 + 0.00025 * t) + (t > 240 ? 0.00004 * (t - 240) : 0);
+  const multOf = (s) => s >= 15 ? 5 : s >= 10 ? 4 : s >= 6 ? 3 : s >= 3 ? 2 : 1;
+  const pad6 = (n) => String(Math.max(0, Math.floor(n))).padStart(6, '0');
+  const rnd = (a, b) => a + Math.random() * (b - a);
+
+  // ---------- vessels: shapes are width profiles w(y), y = 0 bottom .. 1 brim ----------
+  const bowlProf = (y) => Math.sqrt(Math.max(0, 1 - (1 - y) * (1 - y)));
+  const TYPES = {
+    tin:    { w: 0.17, h: 0.17, mouth: 0.17, cap: 0.90, pts: 10, prof: () => 1 },
+    bowl:   { w: 0.24, h: 0.12, mouth: 0.24, cap: 0.80, pts: 10, prof: bowlProf },
+    funnel: { w: 0.20, h: 0.18, mouth: 0.20, cap: 0.80, pts: 10, prof: (y) => Math.max(0.06, y) },
+    peak:   { w: 0.22, h: 0.20, mouth: 0.11, cap: 0.45, pts: 20, prof: (y) => 1 - 0.5 * y },
+    flask:  { w: 0.19, h: 0.19, mouth: 0.10, cap: 0.45, pts: 15, prof: (y) => Math.max(0.55, 2 * Math.sqrt(Math.max(0, y * (1 - y)))), neck: 0.035 },
+    vial:   { w: 0.07, h: 0.20, mouth: 0.07, cap: 0.35, pts: 20, prof: () => 1 },
+    basin:  { w: 0.34, h: 0.15, mouth: 0.34, cap: 2.00, pts: 20, prof: bowlProf }
+  };
+  const NS = 64;
+  function fracAt(T, y) { const f = Math.max(0, Math.min(1, y)) * NS, i = Math.min(NS - 1, Math.floor(f)); return T.cum[i] + (T.cum[i + 1] - T.cum[i]) * (f - i); }
+  function levelOf(T, frac) {
+    if (frac <= 0) return 0; if (frac >= 1) return 1;
+    const c = T.cum; let lo = 0, hi = NS;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (c[m] <= frac) lo = m; else hi = m; }
+    const d = c[hi] - c[lo]; return (lo + (d > 0 ? (frac - c[lo]) / d : 0)) / NS;
+  }
+  for (const k in TYPES) {
+    const T = TYPES[k]; T.key = k; T.cum = [0];
+    let acc = 0;
+    for (let i = 0; i < NS; i++) { let s = 0; for (let j = 0; j < 4; j++) s += T.prof((i + (j + 0.5) / 4) / NS); acc += s / 4 / NS; T.cum.push(acc); }
+    for (let i = 0; i <= NS; i++) T.cum[i] /= acc;
+    T.lineVol = T.cap * fracAt(T, LINE);
+    T.out = []; for (let i = 0; i <= 30; i++) { const y = i / 30; T.out.push([T.prof(y) / 2, y]); }
+    T.top = []; // highest outline point at a given |dx|/w (for shoulder splashes)
+    for (let i = 0; i <= 32; i++) { const f = i / 64; let yt = 0; for (let j = 256; j >= 0; j--) if (T.prof(j / 256) / 2 >= f - 1e-9) { yt = j / 256; break; } T.top.push(yt); }
+  }
+
+  // ---------- canvas and layout ----------
+  let SW = 0, SH = 0, W = 0, H = 0, OX = 0, ST = 0, SB = 0, ctx = null;
+  const CH = [{ dir: -1 }, { dir: -1 }, { dir: 1 }];          // chutes A, B, C. dir -1 = low on the left
+  let L = {};                                                   // geometry in px
+  function layout() {
+    W = Math.min(SW, SH * 0.5); H = SH; OX = (SW - W) / 2;
+    ST = safeEl.offsetHeight || 0; SB = parseFloat(getComputedStyle(safeEl).paddingBottom) || 0;
+    const th = 0.035 * W;
+    const geo = [[0.5, 0.25, 0.26], [0.26, 0.40, 0.13], [0.74, 0.40, 0.13]];
+    geo.forEach((g, i) => Object.assign(CH[i], { px: OX + g[0] * W, py: g[1] * H, half: g[2] * W }));
+    L = {
+      th, hx: OX + 0.5 * W, hy: 0.14 * H, hr: 0.07 * W,
+      beltY: 0.80 * H, beltH: 0.035 * H, trayT: 0.855 * H, trayB: 0.925 * H, trayL: OX + 0.04 * W, trayR: OX + 0.96 * W,
+      spY: 0.53 * H, spR: 0.075 * W, g: 9 * H, spd: 2.4 * W
+    };
+    // latencies the autopilot plans with (seconds)
+    const fall = (d) => Math.sqrt(2 * Math.max(0, d) / L.g);
+    const lipA = CH[0].py + CH[0].half * SIN, lipB = CH[1].py + CH[1].half * SIN;
+    L.slideA = CH[0].half / L.spd; L.slideB = CH[1].half / L.spd;
+    L.fallAB = fall(CH[1].py - th / 2 - lipA);
+    L.fallBV = fall(L.beltY - 0.15 * W - lipB);
+    L.LA = L.slideA + L.fallAB + L.slideB + L.fallBV;
+    L.LB = L.slideB + L.fallBV;
+    parcels = [];
+  }
+
+  // ---------- run state ----------
+  let mode = 'title';
+  let R = null, parcels = [], vessels = [], parts = [], rings = [], labels = [];
+  let vid = 0, best = kit.best(), shake = 0, overT = 0, newBest = false, pulse = 0, flash = 0;
+  let autopilot = false, quiet = false, titleT = 0, splashSnd = 0;
+  const snd = (f, d, t, v) => { if (mode === 'play' && !quiet) GameKit.sound(f, d, t, v); };
+  const buzz = (k) => { if (!quiet) kit.buzz(k); };
+  const AP = { skill: 1, tick: 0, lastTap: -9, target: null, k: -1, fb: -1, fbUntil: -9 };
+
+  function reset() {
+    R = {
+      t: 0, score: 0, streak: 0, bestStreak: 0, filled: 0, perfects: 0, judged: 0,
+      tray: 0, trayL: [], col: 0, wipe: 0, gap: 0.06, last: [], surgeAt: 120 + rnd(0, 3), surgeV: false,
+      poster: [], beltD: 0, warned: false, tick90: 0, surgeSnd: 0
+    };
+    CH[0].dir = -1; CH[1].dir = -1; CH[2].dir = 1;
+    CH.forEach((c) => { c.va = c.dir * TILT; c.from = c.va; c.at = 9; c.rot = 0; c.rotTo = 0; });
+    parcels = []; vessels = []; labels = []; rings = []; parts = [];
+    AP.tick = 0; AP.lastTap = -9; AP.target = null; AP.k = -1; AP.fb = -1; AP.fbUntil = -9; CH.forEach((c) => { c.apT = -9; });
+    addVessel('tin', 0.20);
+  }
+
+  function addVessel(key, x) {
+    const T = TYPES[key];
+    vessels.push({ id: ++vid, T, x, vol: 0, level: 0, layers: [], spilt: false, wob: 0, crossed: false, drip: 0 });
+    R.last.push(key); if (R.last.length > 2) R.last.shift();
+  }
+
+  function pickType(t) {
+    const tab = t < 30 ? { tin: 60, bowl: 40 } : t < 60 ? { tin: 40, bowl: 25, funnel: 35 } : t < 90 ? { tin: 30, bowl: 20, funnel: 25, peak: 25 }
+      : t < 150 ? { tin: 25, bowl: 15, funnel: 20, peak: 20, flask: 20 } : { tin: 20, bowl: 10, funnel: 15, peak: 15, flask: 15, vial: 15, basin: 10 };
+    const banned = R.last.length === 2 && R.last[0] === R.last[1] ? R.last[0] : null;   // never three in a row
+    // a wide shape always arrives just before a surge
+    if (!R.surgeV && t >= R.surgeAt - 4 && t < R.surgeAt) {
+      const wide = t >= 150 && (Math.random() < 0.5 || banned === 'bowl') ? 'basin' : 'bowl';
+      if (wide !== banned) { R.surgeV = true; return wide; }
+    }
+    let sum = 0; for (const k in tab) if (k !== banned) sum += tab[k];
+    let r = Math.random() * sum;
+    for (const k in tab) { if (k === banned) continue; r -= tab[k]; if (r <= 0) return k; }
+    return 'tin';
+  }
+
+  const surgePhase = () => R.t >= R.surgeAt ? (R.t < R.surgeAt + 2.5 ? 'surge' : 'none') : (R.t >= R.surgeAt - 1.5 ? 'warn' : 'none');
+  const flowNow = () => flowAt(R.t) * (surgePhase() === 'surge' ? 1.7 : 1);
+
+  // ---------- one fixed simulation step ----------
+  function step(h) {
+    const live = mode === 'play';
+    R.t += h;
+    const v = beltAt(R.t);
+    R.beltD += v * h;
+
+    // paint colour every 45 s
+    const col = Math.floor(R.t / 45) % 3;
+    if (col !== R.col) { R.col = col; R.wipe = 0.3; }
+    R.wipe = Math.max(0, R.wipe - h);
+
+    // surges
+    if (R.t >= R.surgeAt + 2.5) { R.surgeAt += 22 + rnd(-3, 3); R.surgeV = false; }
+    if (surgePhase() === 'warn') {
+      R.surgeSnd -= h;
+      if (R.surgeSnd <= 0) { R.surgeSnd = 0.125; snd(300 + 400 * (1 - (R.surgeAt - R.t) / 1.5), 0.1, 'sine', 0.035); }
+    }
+
+    // the hopper pours one parcel per step, always
+    parcels.push({ st: 'h', x: L.hx, y: L.hy + L.hr * 0.92, vy: 0, vol: flowNow() * h, c: R.col, s: 0, ci: 0, k: 0, dead: false });
+
+    const th2 = L.th / 2;
+    for (const p of parcels) {
+      if (p.dead) { p.gone = true; continue; }
+      if (p.st === 'h') {
+        p.vy += L.g * h; p.y += p.vy * h;
+        const sy = CH[0].py - th2;
+        if (p.y >= sy) { p.y = sy; p.st = 'c'; p.ci = 0; p.s = 0; }
+      } else if (p.st === 'c') {
+        const C = CH[p.ci];
+        p.s += C.dir * L.spd * h;
+        if (Math.abs(p.s) >= C.half) {
+          const sg = p.s > 0 ? 1 : -1;
+          p.x = C.px + sg * C.half * COS; p.y = C.py + C.half * SIN; p.vy = 0;
+          if (p.ci === 0) p.st = 'f';
+          else { p.st = 'd'; p.k = (p.ci - 1) * 2 + (sg > 0 ? 1 : 0); p.x = OX + SP[p.k] * W; }
+        }
+      } else if (p.st === 'f') {
+        p.vy += L.g * h; p.y += p.vy * h;
+        const ci = p.x < CH[0].px ? 1 : 2, C = CH[ci];
+        const sy = C.py + (p.x - C.px) * Math.tan(C.dir * TILT) - th2;
+        if (p.y >= sy) { p.y = sy; p.st = 'c'; p.ci = ci; p.s = (p.x - C.px) / COS; }
+      } else { // 'd': falling out of a spout onto the belt
+        p.vy += L.g * h; p.y += p.vy * h;
+        land(p);
+      }
+    }
+    parcels = parcels.filter((p) => !p.gone);
+
+    // belt and vessels
+    for (const V of vessels) { V.x += v * h; V.wob = Math.max(0, V.wob - h); }
+    for (let i = vessels.length - 1; i >= 0; i--) {
+      const V = vessels[i];
+      if (V.x - V.T.w / 2 > 1) { vessels.splice(i, 1); judge(V); }
+    }
+    const lastV = vessels[vessels.length - 1];
+    const leftEdge = lastV ? lastV.x - lastV.T.w / 2 : 2;
+    if (!lastV || leftEdge - R.gap > -0.01) {
+      const key = pickType(R.t), T = TYPES[key];
+      addVessel(key, (lastV ? leftEdge - R.gap : 0) - T.w / 2);
+      const gMin = Math.max(0.018, 0.03 - 0.00005 * R.t), gMax = Math.max(0.054, 0.078 - 0.0001 * R.t);
+      R.gap = rnd(gMin, gMax);
+    }
+
+    // drip tray
+    drain(TRAY_DRAIN * h);
+    const fill = R.tray / TRAY_CAP;
+    if (live) {
+      if (fill >= 0.7 && !R.warned) { R.warned = true; buzz('medium'); }
+      if (fill < 0.6) R.warned = false;
+      if (fill >= 0.9) { R.tick90 -= h; if (R.tick90 <= 0) { R.tick90 = 0.5; snd(90, 0.08, 'sine', 0.09); } } else R.tick90 = 0;
+      if (R.tray >= TRAY_CAP) { gameOver(); return; }
+    } else if (R.tray > TRAY_CAP * 0.62) drain(R.tray - TRAY_CAP * 0.62); // the title machine never runs over
+
+    if (live ? autopilot : true) apStep(h);
+  }
+
+  function addLayer(list, vol, c) {
+    const top = list[list.length - 1];
+    if (top && top.c === c) top.v += vol; else list.push({ c, v: vol });
+  }
+  function drain(vol) {
+    vol = Math.min(vol, R.tray); R.tray -= vol;
+    while (vol > 1e-9 && R.trayL.length) {
+      const top = R.trayL[R.trayL.length - 1], d = Math.min(top.v, vol);
+      top.v -= d; vol -= d; if (top.v <= 1e-9) R.trayL.pop();
+    }
+  }
+
+  function land(p) {
+    const xw = SP[p.k];
+    let hit = null;
+    for (const V of vessels) if (Math.abs(xw - V.x) < V.T.w / 2) { hit = V; break; }
+    if (hit) {
+      const T = hit.T, dx = Math.abs(xw - hit.x), hp = T.h * W;
+      if (dx <= T.mouth / 2) {
+        const sy = L.beltY - hit.level * hp;
+        if (p.y >= sy) { p.y = sy; p.dead = true; pour(hit, p); }
+      } else {
+        const sy = L.beltY - T.top[Math.min(32, Math.round(dx / T.w * 64))] * hp;
+        if (p.y >= sy) { p.y = sy; p.dead = true; spill(p.vol, p.x, sy, p.c, hit); }
+      }
+    } else if (p.y >= L.beltY) { p.y = L.beltY; p.dead = true; spill(p.vol, p.x, L.beltY, p.c, null); }
+  }
+
+  function pour(V, p) {
+    const T = V.T;
+    if (V.spilt || V.vol >= T.cap - 1e-6) { V.spilt = true; V.drip = Math.min(1, V.drip + 0.05); spill(p.vol, p.x, p.y, p.c, V); return; }
+    const room = T.cap - V.vol, put = Math.min(room, p.vol);
+    addLayer(V.layers, put, p.c); V.vol += put;
+    if (p.vol > room) { V.spilt = true; spill(p.vol - room, p.x, p.y, p.c, V); }
+    V.level = levelOf(T, V.vol / T.cap); V.wob = 0.3;
+    if (!V.crossed && V.level >= LINE) { V.crossed = true; snd(520 + Math.min(16, R.streak) * 45, 0.07, 'triangle', 0.045); }
+    if (Math.random() < 0.12 && parts.length < 140) {
+      const a = -Math.PI / 2 + rnd(-0.9, 0.9), s = rnd(40, 110);
+      parts.push({ x: p.x, y: p.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: rnd(1.5, 3), c: PAINT[p.c], life: 0.35, floor: p.y + 2 });
+    }
+  }
+
+  function spill(vol, x, y, c, V) {
+    R.tray += vol; addLayer(R.trayL, vol, c);
+    if (V && !V.spilt && y < L.beltY - 1) V.drip = Math.min(1, V.drip + 0.03);
+    if (parts.length < 160 && Math.random() < 0.3) {
+      const a = -Math.PI / 2 + rnd(-1.2, 1.2), s = rnd(50, 150);
+      parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: rnd(1.5, 3.2), c: PAINT[c], life: 0.4, floor: L.beltY });
+    }
+    if (parts.length < 160 && Math.random() < 0.18) {
+      // a drip falls off the belt edge into the tray
+      parts.push({ x: x + rnd(-6, 6), y: L.beltY + L.beltH, vx: 0, vy: rnd(20, 60), r: rnd(2, 3.4), c: PAINT[c], life: 1, floor: trayLevelY(), drip: true });
+    }
+    splashSnd -= 1;   // tiny noise ticks while spilling, at most about 8 a second
+    if (splashSnd <= 0) { splashSnd = 15; snd(1700 + Math.random() * 1400, 0.015, 'square', 0.012); }
+  }
+  const trayLevelY = () => L.trayB - 4 - (L.trayB - L.trayT - 8) * Math.min(1, R.tray / TRAY_CAP);
+
+  function judge(V) {
+    const T = V.T, y = V.level; R.judged++;
+    let res, gain = 0;
+    const m = multOf(R.streak);
+    if (V.spilt) res = 'SPILT';
+    else if (y < 0.10) res = 'SKIP';
+    else if (y < 0.70) res = 'SHORT';
+    else if (y <= 0.90) res = (y >= 0.77 && y <= 0.83) ? 'PERFECT' : 'FILLED';
+    else res = 'BRIMMING';
+    const live = mode === 'play';
+    if (res === 'FILLED' || res === 'PERFECT') {
+      gain = T.pts * m * (res === 'PERFECT' ? 2 : 1);
+      R.streak++; R.bestStreak = Math.max(R.bestStreak, R.streak); R.filled++;
+      if (multOf(R.streak) > m) pulse = 1; else pulse = Math.max(pulse, 0.45);
+      if (res === 'PERFECT') { R.perfects++; drain(SPONGE); if (live) { snd(660, 0.08, 'sine', 0.06); setTimeout(() => snd(990, 0.12, 'sine', 0.06), 80); } }
+      R.poster.push({ T, layers: V.layers.map((l) => ({ c: l.c, v: l.v })), vol: V.vol, perfect: res === 'PERFECT' });
+      if (R.poster.length > 24) R.poster.shift();
+    } else if (res === 'BRIMMING') { gain = Math.floor(T.pts / 2); R.streak = 0; }
+    else if (res === 'SHORT' || res === 'SPILT') {
+      R.streak = 0;
+      if (live) { snd(110, 0.1, 'sine', 0.09); if (res === 'SPILT' && !quiet) shake = Math.max(shake, 3); }
+    }
+    R.score += gain;
+    if (res !== 'SKIP') labels = [{ text: res + (gain ? ' +' + gain : ''), t: 0, hot: res === 'PERFECT' }];
+  }
+
+  function gameOver() {
+    mode = 'over'; overT = 0;
+    if (quiet) return;
+    shake = 9; kit.buzz('heavy');
+    newBest = kit.saveBest(R.score); best = kit.best();
+    [520, 400, 300, 220, 160, 110].forEach((f, i) => setTimeout(() => GameKit.sound(f, 0.12, 'sine', 0.06), i * 70));
+  }
+
+  // ---------- input: tap a chute ----------
+  function chuteBox(C) {
+    const dx = C.half * COS, dy = C.half * SIN, pad = 28 + L.th / 2;
+    return { x0: C.px - dx - pad, x1: C.px + dx + pad, y0: C.py - dy - pad, y1: C.py + dy + pad };
+  }
+  function chuteAt(x, y) {
+    let bestI = -1, bd = 1e9;
+    CH.forEach((C, i) => {
+      const b = chuteBox(C);
+      if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) { const d = Math.hypot(x - C.px, y - C.py); if (d < bd) { bd = d; bestI = i; } }
+    });
+    return bestI;
+  }
+  function tip(i, fromDemo) {
+    const C = CH[i];
+    C.dir = -C.dir; C.from = C.va; C.at = 0; C.rotTo += Math.PI / 2;
+    if (fromDemo && !quiet) rings.push({ x: C.px, y: C.py, t: 0 });
+    snd(220, 0.03, 'square', 0.05); if (!fromDemo) buzz();
+  }
+  function startRun() { reset(); mode = 'play'; overT = 0; newBest = false; shake = 0; buzz(); }
+  // store screenshots: fast-forward an autopilot run to mid-game so the shots show striped shapes and a real score
+  function warp(to) {
+    quiet = true;
+    for (let tries = 0; tries < 6; tries++) {
+      let n = 0;
+      while (mode === 'play' && R.t < to && n++ < 200000) step(STEP);
+      if (mode === 'play' && (R.streak >= 3 || tries >= 3)) break;   // prefer a run with a live streak to show
+      reset(); mode = 'play';
+    }
+    quiet = false; labels = []; parts = []; rings = []; shake = 0; acc = 0;
+    CH.forEach((c) => { c.va = c.dir * TILT; c.at = 9; c.rot = c.rotTo; });
+  }
+
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const x = e.clientX, y = e.clientY;
+    if (mode === 'title') { startRun(); return; }
+    if (mode === 'over') { if (overT > 0.75) startRun(); return; }
+    if (mode === 'paused') { mode = 'play'; return; }
+    const i = chuteAt(x, y);
+    if (i >= 0) tip(i, false);
+  });
+  kit.onPause(() => { if (mode === 'play') mode = 'paused'; });
+
+  // ---------- demo autopilot ----------
+  const fallT = (vy, d) => d <= 0 ? 0 : (-vy + Math.sqrt(vy * vy + 2 * L.g * d)) / L.g;
+  const spoutOf = (side) => (side - 1) * 2 + (CH[side].dir > 0 ? 1 : 0);
+  function predict(p) { // where (spout) and when (s) a parcel will reach the vessels, with chutes as they are now
+    const A = CH[0], th2 = L.th / 2;
+    if (p.st === 'h') { const t = fallT(p.vy, A.py - th2 - p.y); return [spoutOf(A.dir < 0 ? 1 : 2), t + L.slideA + L.fallAB + L.slideB + L.fallBV]; }
+    if (p.st === 'c') {
+      const C = CH[p.ci], rem = (C.half - p.s * C.dir) / L.spd;
+      if (p.ci === 0) return [spoutOf(A.dir < 0 ? 1 : 2), rem + L.fallAB + L.slideB + L.fallBV];
+      return [spoutOf(p.ci), rem + L.fallBV];
+    }
+    if (p.st === 'f') { const side = p.x < A.px ? 1 : 2, C = CH[side]; return [spoutOf(side), fallT(p.vy, C.py - th2 - p.y) + L.slideB + L.fallBV]; }
+    return [p.k, fallT(p.vy, L.beltY - 0.15 * W - p.y)];
+  }
+  function vesselUnder(xs, dt, v, m) {
+    for (const V of vessels) { const c = V.x + v * dt; if (Math.abs(c - xs) <= V.T.mouth / 2 - (m || 0)) return V; }
+    return null;
+  }
+  function apStep(h) {
+    AP.tick -= h; if (AP.tick > 0) return; AP.tick = AP.skill < 1 ? 0.25 + Math.random() * 0.25 : 0.08;
+    if (R.t - AP.lastTap < 0.12) return;
+    const v = beltAt(R.t), Q = flowAt(R.t), surging = surgePhase() !== 'none';
+    // paint in the pipes, by how committed it is: 0 = hopper or chute A, 1 = on its way down B or C, 2 = out of a spout
+    const inf = [new Map(), new Map(), new Map()];
+    for (const p of parcels) {
+      if (p.dead) continue;
+      const [k, eta] = predict(p), V = vesselUnder(SP[k], eta, v);
+      if (!V) continue;
+      const s = p.st === 'd' ? 2 : (p.st === 'f' || (p.st === 'c' && p.ci > 0)) ? 1 : 0;
+      inf[s].set(V, (inf[s].get(V) || 0) + p.vol);
+    }
+    const got = (V, s0) => { if (AP.skill < 1) return 0; let a = 0; for (let s = s0; s < 3; s++) a += inf[s].get(V) || 0; return a; };
+    const sideOf = (k) => (k < 2 ? 1 : 2);
+    const cur = spoutOf(CH[0].dir < 0 ? 1 : 2);
+    const stageAfter = (k) => (k === cur ? 0 : sideOf(k) !== sideOf(cur) ? 1 : 2); // paint that keeps going where it was if we switch to k
+    const latOf = (k) => (k === cur ? 0.05 : sideOf(k) !== sideOf(cur) ? L.LA : L.LB);
+    const volTo = (V, y, s0) => V.T.cap * fracAt(V.T, y) - V.vol - got(V, s0);
+    const availOf = (V, k, remain) => { let a = Math.max(0, remain - 0.1); for (let j = k + 1; j < 4; j++) a += Math.max(0, Math.min(V.T.mouth, 0.24) / v - 0.22); return a; };
+    const pick = (list) => list.length ? list.reduce((a, b) => (b.pri > a.pri ? b : a)) : null;
+    const M = 0.004;
+    const cands = [], backups = [];
+    for (let k = 0; k < 4; k++) {
+      const lat = latOf(k), V = vesselUnder(SP[k], lat, v, M);
+      if (!V || V.spilt) continue;
+      const c = V.x + v * lat, remain = (SP[k] - (c - V.T.mouth / 2 + M)) / v, s0 = stageAfter(k);
+      const want = volTo(V, LINE, s0);
+      const started = V.level >= 0.1 && !V.sponge;
+      const feasible = Q * availOf(V, k, remain) * 0.95 >= volTo(V, 0.72, s0);
+      if (want > (k === cur ? 0.03 : 0.06) && remain >= 0.22 && feasible && !V.sponge && !(V.done && want < 0.12)) {
+        let pri = (started ? 3 : 0) + 2 * c + (surging && (V.T.key === 'bowl' || V.T.key === 'basin') ? 1 : 0);
+        const nextWin = k < 3 ? Math.min(V.T.mouth, 0.24) / v : 0;
+        if (want > Q * (remain + nextWin)) pri -= 2;
+        if (k === cur) pri += 0.3;
+        cands.push({ k, V, pri, remain });
+      } else if (remain >= 0.15) {
+        // nowhere good to pour: top up inside the perfect band, or splash a little into a shape that will be skipped
+        if (V.vol >= V.T.lineVol * 0.9) { if (volTo(V, 0.82, s0) > 0.02) backups.push({ k, V, pri: 2 }); else if (volTo(V, 0.86, s0) > 0.02) backups.push({ k, V, pri: 0.5 }); }
+        else if ((V.sponge || V.vol < 0.01) && !feasible && V.T.cap * fracAt(V.T, 0.1) > 0.08 && volTo(V, 0.045, s0) > 0.012) backups.push({ k, V, pri: 1, sponge: true });
+        else if (started && want > 0.03) backups.push({ k, V, pri: 1.5 });
+      }
+    }
+    let ch = null;
+    const T0 = AP.target;
+    if (T0 && vessels.includes(T0) && !T0.spilt && AP.k >= 0) {
+      // keep pouring into the current target until the paint already committed to it reaches the line,
+      // or until its mouth is about to leave the spout
+      const k = AP.k, mo = T0.T.mouth / 2 - M;
+      const tArr = (SP[k] - mo - T0.x) / v, tLeave = (SP[k] + mo - T0.x) / v;
+      const alt = pick(cands.filter((c) => c.V !== T0));
+      const viaA = alt ? sideOf(alt.k) !== sideOf(k) : false;
+      const stopLat = viaA ? L.LA - L.slideA : L.fallBV;
+      const need = volTo(T0, LINE, alt ? (viaA ? 1 : 2) : 0);
+      if (need <= 0.015) T0.done = true;
+      else if (tArr < L.LA + 0.1 && tLeave > stopLat + 0.1) ch = { k, V: T0 };
+    }
+    if (!ch) { const c = pick(cands.filter((c) => !(c.V === T0 && (T0.done || c.k === AP.k)))); if (c) ch = { k: c.k, V: c.V }; }
+    AP.target = ch ? ch.V : null; AP.k = ch ? ch.k : -1;
+    if (!ch && backups.length) {
+      const bk = backups.find((c) => c.k === cur && c.pri >= 1) || pick(backups);
+      if (bk.sponge) bk.V.sponge = true;
+      ch = { k: bk.k, V: bk.V };
+    }
+    const soonest = (ks, skip) => { // fallback: the spout where a shape that still needs paint arrives first
+      let bk = -1, bt = 1e9;
+      for (const k of ks) {
+        const lat = latOf(k);
+        for (const V of vessels) {
+          if (V === skip || V.spilt || V.done || volTo(V, LINE, 0) <= 0.06) continue;
+          const tIn = (SP[k] - (V.x + V.T.mouth / 2)) / v;
+          if (tIn < 0) continue;
+          if (V.vol < 0.02 && Q * availOf(V, k, V.T.mouth / v) * 0.9 < volTo(V, LINE, 0)) continue;
+          const t = Math.max(tIn, lat);
+          // never route the stream over a shape that is already full while waiting
+          if (vessels.some((U) => U !== V && U.level >= 0.7 && (SP[k] - (U.x + U.T.mouth / 2)) / v < t + 0.1 && (SP[k] - (U.x - U.T.mouth / 2)) / v > lat - 0.1)) continue;
+          if (t < bt) { bt = t; bk = k; }
+        }
+      }
+      return bk;
+    };
+    let goal = ch ? ch.k : (R.t < AP.fbUntil ? AP.fb : soonest([0, 1, 2, 3], null));
+    if (goal < 0) goal = cur;
+    if (!ch && R.t >= AP.fbUntil) { AP.fb = goal; AP.fbUntil = R.t + 0.5; }
+    const side = sideOf(goal), needA = goal < 2 ? -1 : 1, needL = goal % 2 === 0 ? -1 : 1;
+    const press = (i) => { AP.lastTap = R.t; tip(i, true); };
+    if (CH[0].dir !== needA) { press(0); return; }
+    if (CH[side].dir !== needL) { press(side); return; }
+    if (AP.skill < 1) return;
+    // pre-tip the idle lower chute toward the best thing on its side, once it has drained
+    const idle = side === 1 ? 2 : 1, ks = idle === 1 ? [0, 1] : [2, 3];
+    const others = cands.filter((c) => ks.includes(c.k) && c.V !== AP.target);
+    const pk = others.length ? pick(others).k : soonest(ks, AP.target);
+    const busy = parcels.some((p) => !p.dead && ((p.st === 'c' && p.ci === idle) || (p.st === 'f' && (p.x < CH[0].px ? 1 : 2) === idle)));
+    if (pk >= 0 && !busy && R.t - (CH[idle].apT || -9) > 0.4 && CH[idle].dir !== (pk % 2 === 0 ? -1 : 1)) { CH[idle].apT = R.t; press(idle); }
+  }
+
+  // ---------- per-frame effects ----------
+  function fx(dt) {
+    for (const C of CH) {
+      C.at += dt;
+      const to = C.dir * TILT, os = 2 * Math.PI / 180 * Math.sign(to - C.from || 1);
+      if (C.at < 0.1) { const p = C.at / 0.1, e = 1 - (1 - p) * (1 - p); C.va = C.from + (to + os - C.from) * e; }
+      else if (C.at < 0.22) { const q = (C.at - 0.1) / 0.12; C.va = to + os * (1 - q * q * (3 - 2 * q)); }
+      else C.va = to;
+      C.rot += (C.rotTo - C.rot) * Math.min(1, dt * 30);
+    }
+    for (const p of parts) {
+      p.vy += 700 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      if (p.y > p.floor) p.life = 0;
+    }
+    parts = parts.filter((p) => p.life > 0);
+    rings.forEach((r) => { r.t += dt; }); rings = rings.filter((r) => r.t < 0.3);
+    labels.forEach((l) => { l.t += dt; }); labels = labels.filter((l) => l.t < 0.6);
+    shake = Math.max(0, shake - 30 * dt);
+    pulse = Math.max(0, pulse - dt * 3.2);
+    flash += dt;
+  }
+
+  // ---------- drawing ----------
+  function vesselPath(T, cx, by, s) { // s = px per W unit
+    const w = T.w * s, h = T.h * s;
+    ctx.beginPath();
+    for (let i = 0; i < T.out.length; i++) { const o = T.out[i]; ctx.lineTo(cx + o[0] * w, by - o[1] * h); }
+    for (let i = T.out.length - 1; i >= 0; i--) { const o = T.out[i]; ctx.lineTo(cx - o[0] * w, by - o[1] * h); }
+    ctx.closePath();
+  }
+  function drawVessel(V, cx, by, s, opts) {
+    const T = V.T, w = T.w * s, h = T.h * s, small = opts && opts.small;
+    const sh = small ? 2 : 4;
+    // hard shadow
+    ctx.fillStyle = SHADOW; vesselPath(T, cx + sh, by + sh, s); ctx.fill();
+    if (T.neck) ctx.fillRect(cx - T.mouth * s / 2 + sh, by - h - T.neck * s + sh, T.mouth * s, T.neck * s + 2);
+    if (T.neck) { ctx.fillStyle = PAPER; ctx.fillRect(cx - T.mouth * s / 2, by - h - T.neck * s, T.mouth * s, T.neck * s + 2); }
+    ctx.fillStyle = PAPER; vesselPath(T, cx, by, s); ctx.fill();
+    ctx.save(); vesselPath(T, cx, by, s); ctx.clip();
+    if (!small) { ctx.fillStyle = BAND; ctx.fillRect(cx - w, by - h * 0.9, w * 2, h * 0.2); }
+    // paint, stacked in stripes by colour
+    let acc = 0, prevY = by + 1;
+    const wob = V.wob > 0 && !small ? Math.sin(flash * 60) * (V.wob / 0.3) : 0;
+    for (let i = 0; i < V.layers.length; i++) {
+      const Ly = V.layers[i]; acc += Ly.v;
+      const lv = levelOf(T, acc / T.cap), y = by - lv * h + (i === V.layers.length - 1 ? wob : 0);
+      ctx.fillStyle = PAINT[Ly.c]; ctx.fillRect(cx - w, y, w * 2, prevY - y + 0.6); prevY = y;
+    }
+    ctx.restore();
+    // fill line ticks
+    const lw = T.prof(LINE) * w / 2, ly = by - LINE * h, tk = small ? 2 : 6;
+    ctx.fillStyle = INK;
+    ctx.fillRect(cx - lw - (small ? 1 : 3), ly - (small ? 0.5 : 1), tk, small ? 1 : 2);
+    ctx.fillRect(cx + lw + (small ? 1 : 3) - tk, ly - (small ? 0.5 : 1), tk, small ? 1 : 2);
+    // a spilt vessel keeps a drip stripe running down its right side
+    if (V.drip > 0 && V.layers.length) {
+      const c = PAINT[V.layers[V.layers.length - 1].c], run = V.spilt ? 1 : V.drip, o = T.out, n = o.length - 1;
+      ctx.strokeStyle = c; ctx.lineWidth = small ? 1.5 : 3; ctx.lineCap = 'round'; ctx.beginPath();
+      let ex = 0, ey = 0;
+      for (let i = n; i >= 0 && o[i][1] >= 1 - run - 1e-6; i--) { ex = cx + o[i][0] * w + (small ? 0.5 : 1); ey = by - o[i][1] * h; ctx.lineTo(ex, ey); }
+      ctx.stroke();
+      if (!small) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(ex, ey, 2.4, 0, 7); ctx.fill(); }
+    }
+    // the perfect dot shows while the level sits inside the perfect band
+    if (!small && !V.spilt && V.level >= 0.77 && V.level <= 0.83) {
+      ctx.fillStyle = ULTRA; ctx.beginPath(); ctx.arc(cx + Math.max(w / 2, T.mouth * s / 2) - 2, by - h - (T.neck ? T.neck * s : 0) - 8, 4, 0, 7); ctx.fill();
+    }
+  }
+
+  function drawBackground() {
+    ctx.fillStyle = GROUND; ctx.fillRect(-20, -20, SW + 40, SH + 40);
+    ctx.fillStyle = GROUND2;
+    ctx.beginPath(); ctx.arc(OX + 0.62 * W, 0.36 * H, 0.55 * W, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(OX, H); ctx.arc(OX, H, 0.46 * W, -Math.PI / 2, 0); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(27,26,31,0.07)';
+    for (let i = 1; i < 12; i++) ctx.fillRect(Math.round(OX + i * W / 12), 0, 1, H);
+  }
+
+  function chutePoint(p) { const C = CH[p.ci]; return [C.px + p.s * Math.cos(C.va), C.py + p.s * Math.sin(C.va)]; }
+  function drawStream() {
+    ctx.lineCap = 'round'; ctx.lineWidth = 0.017 * W;
+    const lim = 0.05 * H;
+    let prev = null, px = 0, py = 0;
+    for (const p of parcels) {
+      let x = p.x, y = p.y;
+      if (p.st === 'c' && !p.dead) { const q = chutePoint(p); x = q[0]; y = q[1]; }
+      if (prev && Math.abs(x - px) + Math.abs(y - py) < lim) {
+        ctx.strokeStyle = PAINT[p.c]; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke();
+      }
+      prev = p; px = x; py = y;
+    }
+  }
+
+  function drawMachine() {
+    const ph = surgePhase(), warn = ph === 'warn' ? (1.5 - (R.surgeAt - R.t)) : -1;
+    // chute bodies
+    for (const C of CH) {
+      ctx.save(); ctx.translate(C.px, C.py); ctx.rotate(C.va);
+      ctx.fillStyle = PAPER; ctx.fillRect(-C.half, -L.th / 2, C.half * 2, L.th);
+      ctx.fillStyle = BAND; ctx.fillRect(-C.half, -L.th * 0.24, C.half * 2, L.th * 0.48);
+      ctx.restore();
+    }
+    // vessels on the belt (shadows go under the belt top), clipped to the play column
+    ctx.save(); ctx.beginPath(); ctx.rect(OX, 0, W, H); ctx.clip();
+    for (const V of vessels) { ctx.fillStyle = SHADOW; vesselPath(V.T, OX + V.x * W + 4, L.beltY + 4, W); ctx.fill(); }
+    ctx.restore();
+    drawBelt();
+    ctx.save(); ctx.beginPath(); ctx.rect(OX, 0, W, H); ctx.clip();
+    for (const V of vessels) drawVessel(V, OX + V.x * W, L.beltY, W);
+    ctx.restore();
+    drawStream();
+    // hopper
+    const sw = warn >= 0 ? 1 + 0.08 * Math.min(1, warn / 0.2) : (ph === 'surge' ? 1.04 : 1);
+    const hr = L.hr * sw;
+    ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(L.hx, L.hy, hr, 0, Math.PI); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PAINT[R.col]; ctx.fillRect(L.hx - hr, L.hy - 4, hr * 2, 4);
+    if (R.wipe > 0) {
+      ctx.save(); ctx.beginPath(); ctx.arc(L.hx, L.hy, hr, 0, Math.PI); ctx.closePath(); ctx.clip();
+      const p = 1 - R.wipe / 0.3; ctx.fillStyle = PAINT[R.col]; ctx.fillRect(L.hx - hr, L.hy - 2 + p * hr - hr * 0.35, hr * 2, hr * 0.5);
+      ctx.restore();
+    }
+    if (warn >= 0) {
+      for (let i = 0; i < 2; i++) {
+        const q = (warn - i * 0.75) / 0.75; if (q < 0 || q > 1) continue;
+        ctx.strokeStyle = 'rgba(27,26,31,' + (1 - q).toFixed(3) + ')'; ctx.lineWidth = 4 * (1 - q) + 1;
+        ctx.beginPath(); ctx.arc(L.hx, L.hy, hr * (1.1 + q * 1.6), 0, 7); ctx.stroke();
+      }
+    }
+    // pivots
+    for (const C of CH) {
+      ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(C.px, C.py, 0.022 * W, 0, 7); ctx.fill();
+      ctx.save(); ctx.translate(C.px, C.py); ctx.rotate(C.rot); ctx.fillStyle = PAPER;
+      ctx.fillRect(-0.013 * W, -1.2, 0.026 * W, 2.4); ctx.restore();
+    }
+    // spouts: black quarter-circle funnels
+    ctx.fillStyle = INK;
+    for (let k = 0; k < 4; k++) {
+      const x = OX + SP[k] * W;
+      ctx.beginPath(); ctx.moveTo(x, L.spY); ctx.arc(x, L.spY, L.spR, -Math.PI * 0.75, -Math.PI * 0.25); ctx.closePath(); ctx.fill();
+    }
+  }
+
+  function drawBelt() {
+    const y = L.beltY, bh = L.beltH;
+    ctx.fillStyle = BELT; ctx.fillRect(OX, y, W, bh);
+    ctx.fillStyle = DASH; const sp = 0.07 * W, off = (R.beltD * W) % sp;
+    ctx.save(); ctx.beginPath(); ctx.rect(OX + bh, y, W - bh * 2, bh); ctx.clip();
+    for (let x = OX - sp + off; x < OX + W; x += sp) ctx.fillRect(x, y + bh * 0.42, sp * 0.45, bh * 0.16);
+    ctx.restore();
+    const r = bh * 0.42, a = R.beltD * W / r;
+    for (const cx of [OX + bh * 0.5, OX + W - bh * 0.5]) {
+      ctx.fillStyle = PAPER; ctx.beginPath(); ctx.arc(cx, y + bh / 2, r, 0, 7); ctx.fill();
+      ctx.fillStyle = BELT; ctx.beginPath(); ctx.arc(cx + Math.cos(a) * r * 0.55, y + bh / 2 + Math.sin(a) * r * 0.55, r * 0.22, 0, 7); ctx.fill();
+    }
+  }
+
+  function drawTray() {
+    const x0 = L.trayL, x1 = L.trayR, y0 = L.trayT, y1 = L.trayB, rim = 4;
+    const fill = R.tray / TRAY_CAP, blink = fill >= 0.7 && Math.floor(flash * 4) % 2 === 1;
+    ctx.fillStyle = blink ? PAPER : INK; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.fillStyle = PAPER; ctx.fillRect(x0 + rim, y0 + rim, x1 - x0 - rim * 2, y1 - y0 - rim * 2);
+    if (blink) { ctx.fillStyle = INK; ctx.fillRect(x0 + rim, y0 + rim, x1 - x0 - rim * 2, 2); }
+    const ih = y1 - y0 - rim * 2; let acc = 0, prevY = y1 - rim;
+    for (const Ly of R.trayL) {
+      acc += Ly.v; const y = y1 - rim - ih * Math.min(1, acc / TRAY_CAP);
+      ctx.fillStyle = PAINT[Ly.c]; ctx.fillRect(x0 + rim, y, x1 - x0 - rim * 2, prevY - y + 0.5); prevY = y;
+    }
+    // the 70% mark
+    ctx.fillStyle = INK; ctx.fillRect(x1 - rim - 8, y1 - rim - ih * 0.7 - 1, 8, 2);
+    ctx.save(); ctx.translate(OX + 0.02 * W + 4, (y0 + y1) / 2); ctx.rotate(-Math.PI / 2);
+    ctx.font = '700 10px ' + FONT; ctx.textAlign = 'center'; ctx.fillStyle = INK; ctx.fillText('TRAY', 0, 0); ctx.restore();
+  }
+
+  function text(t, x, y, size, col, align) {
+    ctx.font = '700 ' + size + 'px ' + FONT; ctx.textAlign = align || 'left'; ctx.fillStyle = col || INK;
+    if ('letterSpacing' in ctx) ctx.letterSpacing = (size * 0.04).toFixed(2) + 'px';
+    ctx.fillText(t, x, y);
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+  }
+
+  function drawParts() {
+    for (const p of parts) { ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill(); }
+    for (const r of rings) {
+      const q = r.t / 0.3; ctx.strokeStyle = 'rgba(27,26,31,' + (1 - q).toFixed(3) + ')'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(r.x, r.y, 18 * (0.85 + q * 0.3), 0, 7); ctx.stroke();
+    }
+  }
+
+  function drawLabels() {
+    for (const l of labels) {
+      const pop = l.t < 0.12 ? 1.25 - 0.25 * (l.t / 0.12) : 1, a = l.t > 0.45 ? 1 - (l.t - 0.45) / 0.15 : 1;
+      ctx.save(); ctx.globalAlpha = Math.max(0, a);
+      const x = OX + W - 14, y = 0.325 * H;
+      ctx.translate(x, y); ctx.scale(pop, pop);
+      ctx.font = '700 13px ' + FONT; const tw = ctx.measureText(l.text).width + 16;
+      ctx.fillStyle = l.hot ? ULTRA : INK; ctx.fillRect(-tw, -16, tw, 24);
+      text(l.text, -8, 1, 13, PAPER, 'right');
+      ctx.restore();
+    }
+  }
+
+  function drawHud() {
+    const top = ST + 10;
+    const sx = OX + W - 16;
+    text(pad6(R.score), sx, top + 32, 38, INK, 'right');
+    text('BEST ' + pad6(Math.max(best, R.score)), sx, top + 48, 11, INK, 'right');
+    const m = multOf(R.streak);
+    if (m > 1) {
+      ctx.font = '700 38px ' + FONT; const sw = ctx.measureText('000000').width + 6 * 1.5;
+      const r = 17 * (1 + 0.15 * Math.sin(Math.min(1, pulse) * Math.PI) * (pulse > 0 ? 1 : 0));
+      const cx = sx - sw - 24, cy = top + 19;
+      ctx.fillStyle = ULTRA; ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill();
+      text('X' + m, cx, cy + 5, 14, PAPER, 'center');
+    }
+    // next paint colours: the first dot is the next paint, it grows as the change nears
+    const dx0 = OX + 64;   // clear of the 60 px Back button corner
+    const until = 45 - (R.t % 45), nxt = (R.col + 1) % 3;
+    for (let i = 0; i < 3; i++) {
+      const r = i === 0 ? 4 + 4 * (1 - until / 45) : 4;
+      ctx.fillStyle = PAINT[(nxt + i) % 3]; ctx.beginPath(); ctx.arc(dx0 + 8 + i * 18, top + 20, r, 0, 7); ctx.fill();
+    }
+    text('NEXT', dx0, top + 46, 11, INK, 'left');
+  }
+
+  function drawTitle() {
+    const px = OX + 16, pw = W - 32, py = ST + 58, ph = 150;
+    ctx.fillStyle = PAPER; ctx.fillRect(px, py, pw, ph);
+    text('BRIM', px + 18, py + 62, 54, INK, 'left');
+    text('TILT', px + 18, py + 116, 54, INK, 'left');
+    ctx.font = '700 54px ' + FONT; const tw = ctx.measureText('BRIM').width + 54 * 0.16;
+    const ex = px + 18 + tw + 16;
+    const room = px + pw - ex - 16;
+    const dr = Math.min(30, room / 2 - 2);
+    ctx.fillStyle = VERM; ctx.beginPath(); ctx.arc(ex + dr, py + 44, dr, 0, 7); ctx.fill();
+    ctx.fillStyle = ULTRA; ctx.fillRect(ex, py + 86, Math.max(20, room), 24);
+    text('TIP THE CHUTES. FILL EVERY SHAPE.', px + 18, py + ph - 14, 10, INK, 'left');
+    if (best > 0) text('BEST ' + pad6(best), px + pw - 14, py + 20, 11, INK, 'right');
+    const by = Math.min(H - SB - 10, H * 0.975);
+    ctx.globalAlpha = 0.55 + 0.45 * Math.abs(Math.sin(titleT * 2.4));
+    text('TAP TO POUR', OX + W / 2, by, 13, INK, 'center'); ctx.globalAlpha = 1;
+  }
+
+  function drawFlood() {
+    const col = PAINT[R.col];
+    for (let i = 0; i < 3; i++) {
+      const q = Math.max(0, Math.min(1, (overT - i * 0.08) / 0.44)), e = 1 - Math.pow(1 - q, 3);
+      ctx.fillStyle = col; ctx.fillRect(OX + W * (0.06 + i * 0.32), 0, W * 0.24, H * e);
+    }
+  }
+
+  function drawPoster(x, y, w) {
+    const cols = 6, rows = 4, gap = 3, cell = (w - gap * (cols - 1)) / cols;
+    const s = cell * 0.86 / 0.34;   // the widest shape fills a cell; all shapes share one scale
+    for (let i = 0; i < cols * rows; i++) {
+      const cx = x + (i % cols) * (cell + gap), cy = y + Math.floor(i / cols) * (cell + gap);
+      ctx.fillStyle = GROUND; ctx.fillRect(cx, cy, cell, cell);
+      const e = R.poster[i];
+      if (!e) continue;
+      const V = { T: e.T, layers: e.layers, vol: e.vol, wob: 0, drip: 0, spilt: false };
+      drawVessel(V, cx + cell / 2, cy + cell * 0.5 + e.T.h * s / 2, s, { small: true });
+      if (e.perfect) { ctx.fillStyle = ULTRA; ctx.beginPath(); ctx.arc(cx + cell - 6, cy + 6, 3.2, 0, 7); ctx.fill(); }
+    }
+    return cell * rows + gap * (rows - 1);
+  }
+
+  function drawOver() {
+    if (overT < 0.6) return;
+    const a = Math.min(1, (overT - 0.6) / 0.18), sc = 0.94 + 0.06 * a;
+    const cw = Math.min(W - 32, 360), cx = OX + (W - cw) / 2;
+    const ch = 216 + ((cw - 40 - 15) / 6 * 4 + 9) + 56;   // heading, score, stats, poster, foot
+    const cy = Math.max(ST + 56, (H - ch) / 2);
+    ctx.save(); ctx.globalAlpha = a; ctx.translate(OX + W / 2, cy + ch / 2); ctx.scale(sc, sc); ctx.translate(-(OX + W / 2), -(cy + ch / 2));
+    ctx.fillStyle = INK; ctx.fillRect(cx + 6, cy + 6, cw, ch);
+    ctx.fillStyle = PAPER; ctx.fillRect(cx, cy, cw, ch);
+    let y = cy + 40;
+    text('THE TRAY', cx + 20, y, 24, INK); y += 28;
+    text('RAN OVER', cx + 20, y, 24, INK); y += 52;
+    if (newBest) { ctx.fillStyle = VERM; ctx.beginPath(); ctx.arc(cx + 20 + 112, y - 13, 30, 0, 7); ctx.fill(); }
+    text(pad6(R.score), cx + 20, y, 38, INK);
+    text(newBest ? 'NEW BEST' : 'SCORE', cx + cw - 20, y - 26, 11, newBest ? VERM : INK, 'right');
+    y += 30;
+    const m = Math.floor(R.t / 60), s = Math.floor(R.t % 60);
+    const rows = [['BEST', pad6(best)], ['TIME', m + ':' + String(s).padStart(2, '0')], ['FILLED', String(R.filled)], ['PERFECT', String(R.perfects)], ['STREAK', 'X' + R.bestStreak], ['SHAPES', String(R.judged)]];
+    const colW = (cw - 40) / 2;
+    rows.forEach((r, i) => {
+      const x = cx + 20 + (i % 2) * (colW + 8), yy = y + Math.floor(i / 2) * 20;
+      text(r[0], x, yy, 11, INK, 'left'); text(r[1], x + colW - 8, yy, 11, INK, 'right');
+    });
+    y += 3 * 20 + 6;
+    y += drawPoster(cx + 20, y, cw - 40) + 30;
+    if (overT > 0.75) { ctx.globalAlpha = a * (0.6 + 0.4 * Math.abs(Math.sin(overT * 2.4))); text('TAP TO POUR AGAIN', OX + W / 2, y, 13, INK, 'center'); }
+    ctx.restore();
+  }
+
+  function drawPaused() {
+    const cw = Math.min(W - 32, 320), cx = OX + (W - cw) / 2, cy = H * 0.36, ch = 120;
+    ctx.fillStyle = INK; ctx.fillRect(cx + 6, cy + 6, cw, ch);
+    ctx.fillStyle = PAPER; ctx.fillRect(cx, cy, cw, ch);
+    text('PAUSED', cx + 20, cy + 44, 24, INK);
+    text('TAP TO POUR', OX + W / 2, cy + ch - 26, 13, INK, 'center');
+  }
+
+  function draw() {
+    ctx.save();
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    drawBackground();
+    drawMachine();
+    drawTray();
+    drawParts();
+    if (mode !== 'title') drawLabels();
+    ctx.restore();
+    if (mode === 'title') drawTitle();
+    else drawHud();
+    if (mode === 'over') { drawFlood(); drawOver(); }
+    if (mode === 'paused') drawPaused();
+  }
+
+  // ---------- loop ----------
+  let acc = 0, last = performance.now();
+  function update(dt) {
+    fx(dt);
+    if (mode === 'title') titleT += dt;
+    if (mode === 'over') overT += dt;
+    if (mode === 'play' || mode === 'title') {
+      acc += dt * (mode === 'title' ? 0.75 : 1);
+      let n = 0;
+      while (acc >= STEP && n++ < 12) { acc -= STEP; step(STEP); if (mode !== 'play' && mode !== 'title') { acc = 0; break; } }
+      if (acc > STEP) acc = 0;
+    }
+  }
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    update(dt); draw();
+    requestAnimationFrame(frame);
+  }
+
+  ctx = kit.fitCanvas(cv, (s) => { SW = s.w; SH = s.h; layout(); });
+  reset();
+  for (let i = 0; i < 8 / STEP; i++) step(STEP);   // the title machine is already running when the app opens
+  CH.forEach((c) => { c.va = c.dir * TILT; c.at = 9; });
+  requestAnimationFrame(frame);
+
+  // test hook used by scripts/playtest.mjs and scripts/shoot.mjs
+  window.__game = {
+    state: () => ({ mode, score: R.score, t: Math.round(R.t * 10) / 10, tray: +(R.tray / TRAY_CAP).toFixed(2), streak: R.streak, mult: multOf(R.streak), filled: R.filled, perfects: R.perfects, bestStreak: R.bestStreak, judged: R.judged, surge: surgePhase() }),
+    demo: (on, skill) => {
+      autopilot = !!on; AP.skill = skill === undefined ? 1 : skill;
+      if (autopilot && (mode === 'title' || mode === 'over')) startRun();
+      if (autopilot && mode === 'play' && R.t < 20 && AP.skill >= 1) warp(178.3);
+    },
+    tip: (i) => tip(i, false),
+    start: () => startRun(),
+    sim: (sec, fn) => { const end = R.t + sec; let n = 0; while (mode === 'play' && R.t < end && n++ < 1e7) { if (fn) fn(R.t); step(STEP); } return window.__game.state(); }
+  };
+})();
+</script>
+</body>
+</html>
