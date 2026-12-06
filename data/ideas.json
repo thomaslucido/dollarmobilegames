@@ -138,5 +138,15 @@
     "slug": "brimtilt",
     "status": "built",
     "why": "QA PASS first round (validate OK, playtest 3/3). Flow puzzle not in the last 6 genres; verb is tip-a-chute, not drawing (Wickwalk) or sorting (Griddlewise). Flat modernist poster look on mustard with monospace type is new for the studio. Builder widened narrow-mouth shapes, sped up paint physics and retuned the tray so the design was winnable."
+  },
+  {
+    "date": "2026-12-05",
+    "trend": "tidy-up / object finding (find-and-stow)",
+    "evidence": "Tidy-up title #1 US top free Games on 2026-12-03 snapshot (released 11-18), two more tidying titles in the top free; AppMagic reports 20+ room-sort/tidy launches in Nov 2026. Single snapshot, so medium confidence.",
+    "concept": "Everything aboard a 1970s space pod floats loose. Three lockers each light up with one exact item (type and colour); spot it in the drifting, overlapping heap and tap to stow it while a vent keeps puffing out more clutter. Thruster burns slosh the heap, a magnet pulls in all metal, and the run ends when 40 items are loose.",
+    "name": "Stowpod",
+    "slug": "stowpod",
+    "status": "built",
+    "why": "QA PASS first round (validate OK, playtest PASS ~61fps). Object finding is not in the last 6 genres; the zero-gravity drift and exact-match lockers make it its own game rather than a room sort. Retro space-age cream/tangerine/chocolate stripe look is new for the studio. Designer dropped first name Tumblestow as too close to an existing game."
   }
 ]

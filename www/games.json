@@ -150,5 +150,15 @@
     "added": "2026-11-30",
     "accent": "#3b34e0",
     "status": "built"
+  },
+  {
+    "slug": "stowpod",
+    "name": "Stowpod",
+    "tagline": "Find it floating. Tap to stow. Don't let the pod fill.",
+    "genre": "zero-gravity stow-and-find arcade",
+    "bundleId": "com.thomaslucido.stowpod",
+    "added": "2026-12-05",
+    "accent": "#e8731c",
+    "status": "built"
   }
 ]
