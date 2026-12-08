@@ -148,5 +148,15 @@
     "slug": "stowpod",
     "status": "built",
     "why": "QA PASS first round (validate OK, playtest PASS ~61fps). Object finding is not in the last 6 genres; the zero-gravity drift and exact-match lockers make it its own game rather than a room sort. Retro space-age cream/tangerine/chocolate stripe look is new for the studio. Designer dropped first name Tumblestow as too close to an existing game."
+  },
+  {
+    "date": "2026-12-07",
+    "trend": "logic deduction puzzles",
+    "evidence": "Scout 2026-12-07 trend #1: a cat-themed grid deduction puzzle sits near the top of the US free Games chart (12-03 snapshot); only one snapshot exists so movement is from web search, low-medium confidence.",
+    "concept": "Place sprinklers on a garden grid so every grass square is watered by line-of-sight spray, sprinklers never spray each other, numbered stones touch exactly N sprinklers, and potted cacti stay dry; endless run of growing gardens against a sun clock that refills on each solve.",
+    "name": "Dewplot",
+    "slug": "dewplot",
+    "status": "built",
+    "why": "QA PASS first round (validate OK, playtest PASS ~62fps, demo reached garden 11 with no errors). Logic deduction is not in the last 6 genres; line-of-sight coverage with cacti and a draining sun clock is its own game, not a region one-per-row puzzle. Landscape-architect marker plan on drafting vellum with single-stroke lettering is a new look for the studio. Designer dropped first name Sprinklot as too close to existing apps; orchestrator swapped the keyword \"light up\" for \"puzzle\"."
   }
 ]

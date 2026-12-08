@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Dewplot</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#e8edee;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  canvas{display:block}
+  #safe{position:fixed;left:0;top:0;width:1px;height:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none}
+  #safeb{position:fixed;left:0;bottom:0;width:1px;height:env(safe-area-inset-bottom,0px);visibility:hidden;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="safe"></div><div id="safeb"></div>
+<script src="../../shared/game-kit.js"></script>
+<script src="logic.js"></script>
+<script src="draw.js"></script>
+<script>
+(function () {
+  const kit = GameKit.init({ slug: 'dewplot', backColor: '#e8edee' });
+  const DL = window.DewLogic, D = window.DewDraw, C = D.C;
+  const DEBUG = /[?&]debug/.test(location.search);
+  window.DEWPLOT_DEBUG = DEBUG;
+  const cv = document.getElementById('c');
+  let W = 0, H = 0, ctx = null, bg = null, dprNow = 1;
+  const TIPS_KEY = 'da.best.dewplot-tips';
+  const tipsSeen = () => { try { return localStorage.getItem(TIPS_KEY) === '1'; } catch (e) { return true; } };
+  const markTips = () => { try { localStorage.setItem(TIPS_KEY, '1'); } catch (e) {} };
+
+  // ---------- layout ----------
+  let Lay = {};
+  function layout() {
+    const st = document.getElementById('safe').offsetHeight || 0;
+    const sb = document.getElementById('safeb').offsetHeight || 0;
+    const PW = Math.min(W, 0.58 * H), OX = (W - PW) / 2;
+    const S = Math.min(0.92 * PW, 0.60 * H);
+    const back = !!document.getElementById('gk-back');
+    const by = Math.max(0.21 * H, st + 0.16 * H);
+    Lay = { st, sb, PW, OX, S, bx: OX + (PW - S) / 2, by, back, lx: Math.max(back ? 64 : 16, OX + (back ? 0 : 16)) };
+    // title screen: panel under the Back button, board below it
+    Lay.panelY = st + (back ? 58 : 14);
+    Lay.panelH = Math.max(104, 0.13 * H);
+    Lay.tby = Math.max(by, Lay.panelY + Lay.panelH + 16);
+  }
+  function buildBg() {
+    bg = document.createElement('canvas');
+    bg.width = Math.round(W * dprNow); bg.height = Math.round(H * dprNow);
+    const b = bg.getContext('2d'); b.scale(dprNow, dprNow);
+    b.fillStyle = C.vellum; b.fillRect(0, 0, W, H);
+    b.strokeStyle = C.grid; b.globalAlpha = 0.35; b.lineWidth = 1;
+    b.beginPath();
+    for (let x = ((W / 2) % 24); x < W; x += 24) { b.moveTo(Math.round(x) + 0.5, 0); b.lineTo(Math.round(x) + 0.5, H); }
+    for (let y = 12; y < H; y += 24) { b.moveTo(0, Math.round(y) + 0.5); b.lineTo(W, Math.round(y) + 0.5); }
+    b.stroke();
+  }
+  ctx = kit.fitCanvas(cv, (s) => { W = s.w; H = s.h; dprNow = s.dpr; layout(); buildBg(); });
+
+  // ---------- sound (own WebAudio context, silent until the first tap) ----------
+  let actx = null, noiseBuf = null;
+  function unlockAudio() {
+    if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+    try {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.2, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { actx = null; }
+  }
+  function noise(dur, ftype, freq, vol, delay) {
+    if (!actx) return;
+    try {
+      const t = actx.currentTime + (delay || 0);
+      const src = actx.createBufferSource(); src.buffer = noiseBuf;
+      const f = actx.createBiquadFilter(); f.type = ftype; f.frequency.value = freq; f.Q.value = 1.2;
+      const g = actx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f).connect(g).connect(actx.destination); src.start(t); src.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  function tone(freq, dur, vol, delay, toFreq, type) {
+    if (!actx) return;
+    try {
+      const t = actx.currentTime + (delay || 0);
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+      if (toFreq) o.frequency.exponentialRampToValueAtTime(toFreq, t + dur);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(actx.destination); o.start(t); o.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  const sfx = {
+    place: () => { for (let i = 0; i < 3; i++) noise(0.03, 'bandpass', 2400 + i * 300, 0.09, i * 0.06); },
+    remove: () => noise(0.02, 'highpass', 4000, 0.07),
+    stake: () => noise(0.05, 'bandpass', 3000, 0.06),
+    brk: () => tone(120, 0.1, 0.18),
+    solve: (lvl) => {
+      tone(90, 0.08, 0.25);
+      const base = 261.63 * Math.pow(2, Math.min(8, lvl) / 12);
+      [1, 1.26, 1.5].forEach((m, i) => tone(base * m * 2, 0.16, 0.07, 0.14 + i * 0.1));
+    },
+    tick: () => noise(0.025, 'bandpass', 900, 0.08),
+    out: () => tone(520, 0.9, 0.1, 0, 90)
+  };
+
+  // ---------- garden runtime ----------
+  function makeGarden(G, title) {
+    const P = DL.prepare(G.n, G.type, G.num), N = G.n * G.n;
+    const gd = {
+      G, P, n: G.n, N, title: !!title,
+      spr: new Uint8Array(N), stake: new Uint8Array(N), sprT: new Float64Array(N), arrive: new Float64Array(N).fill(Infinity),
+      wetVis: new Float32Array(N), swipe: new Float32Array(N).fill(1), wob: new Float32Array(N),
+      jS: [], jG: [], jX: [], shrub: [], ring: [], dying: [],
+      time: 0, dirty: false, solved: false, stampT: -1, pulseT: -1, dq: 0, stakePlan: new Uint8Array(N), ev: null
+    };
+    for (let c = 0; c < N; c++) { gd.jS.push(D.jitter()); gd.jG.push(D.jitter()); gd.jX.push(D.jitter()); gd.shrub.push(G.type[c] === DL.HEDGE ? D.shrubJ() : null); gd.ring.push(Math.random()); }
+    for (const [c, v] of G.order) if (v === DL.EM && Math.random() < 0.25) gd.stakePlan[c] = 1;
+    gd.ev = DL.evaluate(P, gd.spr);
+    return gd;
+  }
+  const DIRS = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+  function recompute(gd) {
+    gd.ev = DL.evaluate(gd.P, gd.spr);
+    gd.arrive.fill(Infinity);
+    const n = gd.n;
+    for (let c = 0; c < gd.N; c++) {
+      if (!gd.spr[c]) continue;
+      const x = c % n, y = (c / n) | 0, t0 = gd.sprT[c], r = gd.P.reach[c];
+      if (t0 < gd.arrive[c]) gd.arrive[c] = t0;
+      for (let d = 0; d < 4; d++) for (let k = 1; k <= r[d]; k++) {
+        const e = (y + DIRS[d][1] * k) * n + x + DIRS[d][0] * k, t = t0 + k / 16;
+        if (t < gd.arrive[e]) gd.arrive[e] = t;
+      }
+    }
+  }
+
+  // ---------- state ----------
+  const S = { mode: 'title', t: 0, time: 0, phase: 'solve', phaseT: 0, shake: 0, failT: 0, newBest: false, titleT: 0, cardT: 0, pauseT: 0 };
+  let cur = null, out = null, nextG = null, genIter = null, genFor = 0;
+  let run = null, auto = false, demoNextAt = 0, press = null;
+  let fx = [], fingers = [], flyers = [];
+  let tips = [], tipT = 0, tipPlaced = 0, cactusRingT = -1;
+  let best = kit.best();
+
+  function newRun() {
+    return { g: 1, score: 0, disp: 0, clock: 90, clockOn: false, streak: 0, cleanCount: 0, longest: 0, solved: 0, thumbs: [], time: 0, lastTick: 99, gain: 0, gainT: -1 };
+  }
+  const P_ = (g) => DL.params(g);
+  function queueGen(g) { genIter = DL.generateG(g); genFor = g; nextG = null; }
+  function pumpGen(budget) {
+    if (!genIter) return;
+    const t0 = performance.now();
+    while (performance.now() - t0 < budget) {
+      const r = genIter.next();
+      if (r.done) { nextG = r.value; genIter = null; return; }
+    }
+  }
+
+  function titleGarden() { return makeGarden(DL.generate(4 + ((Math.random() * 3) | 0)), true); }
+
+  function startRun() {
+    run = newRun();
+    S.mode = 'play'; S.t = 0; S.newBest = false;
+    out = cur; cur = makeGarden(DL.generate(1));
+    S.phase = 'slide'; S.phaseT = 0;
+    queueGen(2);
+    tips = []; cactusRingT = -1;
+    if (!tipsSeen() && !auto) tips = [0, 1, 2, 3, 4];
+    tipT = 0; tipPlaced = 0;
+    press = null; demoNextAt = S.time + 0.9;
+    kit.buzz();
+  }
+
+  // demo screenshot fast-forward: gardens 1 to 5 solved clean with plausible times, garden 6 opened
+  function fastForward() {
+    run = newRun();
+    for (let g = 1; g <= 5; g++) {
+      const G = DL.generate(g), p = P_(g);
+      const grass = G.type.filter((t) => t === DL.GRASS).length;
+      const secs = Math.round(p.par * (0.3 + Math.random() * 0.2));
+      run.clock = Math.min(120, run.clock - secs * p.drain + p.bonus);
+      run.score += Math.round((10 * grass + 5 * Math.max(0, p.par - secs)) * (1 + 0.25 * Math.min(8, run.streak)));
+      run.streak++; run.cleanCount++; run.longest = Math.max(run.longest, run.streak); run.solved++; run.time += secs;
+      run.thumbs.push({ n: G.n, type: G.type });
+    }
+    run.disp = run.score; run.g = 6; run.clockOn = true;
+    out = null; cur = makeGarden(DL.generate(6));
+    S.mode = 'play'; S.phase = 'solve'; S.phaseT = 0; S.t = 0;
+    queueGen(7);
+    tips = []; cactusRingT = -1;
+    demoNextAt = S.time + 0.5;
+  }
+
+  function gameOver() {
+    S.mode = 'over'; S.t = 0; S.failT = 0; press = null;
+    S.newBest = kit.saveBest(run.score);
+    best = kit.best();
+    markTips(); tips = [];
+    sfx.out(); kit.buzz('heavy'); S.shake = 6;
+  }
+
+  // ---------- rules on the live board ----------
+  const BREAK_MSG = { c: 'TWO SPRINKLERS SPRAY EACH OTHER', s: 'TOO MANY SPRINKLERS TOUCH A STONE', k: 'THE CACTUS IS GETTING WET' };
+  function cellCenter(gd, c, bx, by) { const cs = Lay.S / gd.n; return [bx + (c % gd.n + 0.5) * cs, by + (((c / gd.n) | 0) + 0.5) * cs]; }
+  function boardY() { return S.mode === 'title' ? Lay.tby : Lay.by; }
+  function cellAt(x, y) {
+    if (!cur) return -1;
+    const cs = Lay.S / cur.n, bx = Lay.bx, by = boardY();
+    const i = Math.floor((x - bx) / cs), j = Math.floor((y - by) / cs);
+    if (i < 0 || j < 0 || i >= cur.n || j >= cur.n) return -1;
+    return j * cur.n + i;
+  }
+  function firstTouch() { if (run && !run.clockOn && S.mode === 'play') run.clockOn = true; }
+
+  function cellTap(c, fromDemo) {
+    const gd = cur; if (!gd || gd.solved) return;
+    const t = gd.G.type[c];
+    if (t === DL.CACTUS) { gd.wob[c] = 0.3; firstTouch(); return; }
+    if (t !== DL.GRASS) return;
+    firstTouch();
+    const before = new Set(gd.ev.keys);
+    if (gd.spr[c]) {
+      gd.spr[c] = 0; gd.dying.push({ c, t: S.time });
+      sfx.remove();
+      recompute(gd);
+    } else {
+      gd.spr[c] = 1; gd.stake[c] = 0; gd.sprT[c] = S.time;
+      sfx.place(); if (!fromDemo) kit.buzz();
+      recompute(gd);
+      const [x, y] = cellCenter(gd, c, Lay.bx, boardY()), cs = Lay.S / gd.n;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + Math.random() * 0.5, v = cs * (1.6 + Math.random() * 1.6);
+        fx.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.35, max: 0.35, a });
+      }
+      tipPlaced++;
+      if (!gd.title && run) {
+        const fresh = gd.ev.keys.some((k) => !before.has(k));
+        if (fresh) {
+          run.clock = Math.max(0, run.clock - 4); gd.dirty = true;
+          flyers.push({ t: 0 });
+          sfx.brk(); if (!fromDemo) kit.buzz('heavy'); S.shake = 4;
+        }
+      }
+    }
+    if (gd.ev.solved) onSolved();
+  }
+  function cellHold(c, fromDemo) {
+    const gd = cur; if (!gd || gd.solved) return;
+    if (gd.G.type[c] !== DL.GRASS || gd.spr[c]) return;
+    firstTouch();
+    gd.stake[c] = gd.stake[c] ? 0 : 1; sfx.stake(); if (!fromDemo) kit.buzz();
+  }
+
+  function onSolved() {
+    const gd = cur; gd.solved = true; gd.stampT = 0; gd.pulseT = 0;
+    S.phase = 'stamp'; S.phaseT = 0; S.shake = 3;
+    if (!gd.title) kit.buzz('medium');
+    if (gd.title || !run) { sfx.solve(0); return; }
+    const p = P_(run.g), clean = !gd.dirty;
+    const mult = clean ? 1 + 0.25 * Math.min(8, run.streak) : 1;
+    const pts = Math.round((10 * gd.P.grass.length + 5 * Math.max(0, p.par - gd.time)) * mult);
+    run.score += pts; run.gain = pts; run.gainT = 0;
+    if (clean) { run.streak++; run.cleanCount++; run.longest = Math.max(run.longest, run.streak); } else run.streak = 0;
+    run.clock = Math.min(120, run.clock + p.bonus);
+    run.solved++; run.thumbs.push({ n: gd.n, type: gd.G.type });
+    sfx.solve(clean ? run.streak : 0);
+    if (run.g >= 4) { tips = tips.filter((k) => k === 5); }
+  }
+
+  function advance() {
+    out = cur;
+    if (S.mode === 'title') { cur = makeGarden(nextG, true); queueGen(4 + ((Math.random() * 3) | 0)); }
+    else {
+      run.g++;
+      cur = makeGarden(nextG);
+      queueGen(run.g + 1);
+      if (run.g === 1 + 3 && cur.P.cacti.length && !auto && !tipsSeen()) { tips = [5]; tipT = 0; tipPlaced = 0; cactusRingT = 0; }
+    }
+    S.phase = 'slide'; S.phaseT = 0;
+    demoNextAt = S.time + (S.mode === 'title' ? 0.9 : 0.6);
+  }
+
+  // ---------- demo autopilot (uses the same tap/hold functions a finger uses) ----------
+  function demoStep() {
+    const gd = cur; if (!gd || gd.solved) return;
+    const solSet = new Set(gd.G.sol);
+    let act = null;
+    for (let c = 0; c < gd.N && !act; c++) if (gd.spr[c] && !solSet.has(c)) act = { c, hold: false };
+    while (!act && gd.dq < gd.G.order.length) {
+      const [c, v] = gd.G.order[gd.dq];
+      if (v === DL.SP && !gd.spr[c]) act = { c, hold: false };
+      else if (v === DL.EM && gd.stakePlan[c] && !gd.stake[c] && !gd.spr[c]) { act = { c, hold: true }; gd.dq++; }
+      else gd.dq++;
+    }
+    if (!act) for (const c of gd.G.sol) if (!gd.spr[c]) { act = { c, hold: false }; break; }
+    if (!act) return;
+    const [x, y] = cellCenter(gd, act.c, Lay.bx, boardY());
+    fingers.push({ x, y, t: 0, hold: act.hold });
+    if (act.hold) cellHold(act.c, true); else cellTap(act.c, true);
+  }
+
+  // ---------- input ----------
+  function qHit(x, y) {
+    const tb = titleBlock();
+    return x >= tb.qx - 6 && x <= tb.x1 + 6 && y >= tb.y0 - 8 && y <= tb.y1 + 8;
+  }
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); unlockAudio();
+    const x = e.clientX, y = e.clientY;
+    if (S.mode === 'title') { startRun(); return; }
+    if (S.mode === 'over') { if (S.t > 0.75) startRun(); return; }
+    if (S.mode === 'paused') { S.mode = 'play'; return; }
+    if (qHit(x, y)) { tips = [0, 1, 2, 3, 4, 5]; tipT = 0; tipPlaced = 0; return; }
+    if (S.phase !== 'solve') return;
+    const c = cellAt(x, y); if (c < 0) return;
+    if (e.button === 2) { cellHold(c); return; }
+    press = { x, y, c, t: performance.now(), held: false, id: e.pointerId };
+  });
+  cv.addEventListener('pointermove', (e) => { if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 12) press = null; });
+  const up = () => {
+    if (press && !press.held && S.mode === 'play' && S.phase === 'solve') cellTap(press.c);
+    press = null;
+  };
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', () => { press = null; });
+  kit.onPause(() => { if (S.mode === 'play') { S.mode = 'paused'; S.pauseT = 0; press = null; } });
+
+  // ---------- update ----------
+  function update(dt) {
+    S.time += dt; S.t += dt; S.titleT += dt;
+    S.shake = Math.max(0, S.shake - 30 * dt);
+    pumpGen(S.phase === 'stamp' && S.phaseT > 0.8 ? 12 : 6);
+    for (const f of fx) { f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= 0.9; f.vy *= 0.9; f.life -= dt; }
+    fx = fx.filter((f) => f.life > 0);
+    for (const f of fingers) f.t += dt; fingers = fingers.filter((f) => f.t < 0.5);
+    for (const f of flyers) f.t += dt; flyers = flyers.filter((f) => f.t < 0.9);
+    if (run) {
+      run.disp += (run.score - run.disp) * Math.min(1, dt * 6); if (Math.abs(run.score - run.disp) < 1) run.disp = run.score;
+      if (run.gainT >= 0) run.gainT += dt;
+    }
+    if (S.mode === 'over') { S.failT += dt; tickGarden(cur, dt); return; }
+    if (cur) tickGarden(cur, dt);
+    if (out) tickGarden(out, dt);
+    S.phaseT += dt;
+
+    if (S.phase === 'stamp') {
+      if (S.phaseT >= 0.8 && nextG) advance();
+    } else if (S.phase === 'slide') {
+      if (S.phaseT >= 0.45) { S.phase = 'solve'; S.phaseT = 0; out = null; }
+    } else if (S.phase === 'solve') {
+      if (press && !press.held && performance.now() - press.t >= 300) { press.held = true; cellHold(press.c); }
+      if (S.mode === 'play' && run) {
+        if (run.clockOn) {
+          const p = P_(run.g);
+          cur.time += dt; run.time += dt;
+          run.clock -= dt * p.drain;
+          if (run.clock < 10 && Math.ceil(run.clock) < run.lastTick) { run.lastTick = Math.ceil(run.clock); if (run.clock > 0) sfx.tick(); }
+          if (run.clock >= 10) run.lastTick = 99;
+          if (run.clock <= 0) { run.clock = 0; gameOver(); return; }
+        }
+        // tips
+        if (tips.length) {
+          tipT += dt;
+          const need = tips[0] === 0 ? 0 : 1.2;
+          if (tipT >= 6 || (tipPlaced > need && tipT >= 1.2)) { tips.shift(); tipT = 0; tipPlaced = 0; if (!tips.length && run.g >= 4) markTips(); }
+        }
+        if (cactusRingT >= 0) { cactusRingT += dt; if (cactusRingT > 2) cactusRingT = -1; }
+      }
+      const autoOn = S.mode === 'title' || auto;
+      if (autoOn && S.time >= demoNextAt) {
+        demoStep();
+        demoNextAt = S.time + (S.mode === 'title' ? 0.8 : 0.3 + Math.random() * 0.3);
+      }
+    }
+  }
+  function tickGarden(gd, dt) {
+    for (let c = 0; c < gd.N; c++) {
+      if (gd.wob[c] > 0) gd.wob[c] = Math.max(0, gd.wob[c] - dt);
+      if (gd.G.type[c] !== DL.GRASS && gd.G.type[c] !== DL.CACTUS) continue;
+      const reached = S.time >= gd.arrive[c];
+      if (reached) {
+        if (gd.wetVis[c] <= 0.001) gd.swipe[c] = 0;
+        gd.wetVis[c] = 1;
+        if (gd.swipe[c] < 1) gd.swipe[c] = Math.min(1, gd.swipe[c] + dt / 0.12);
+      } else if (gd.wetVis[c] > 0) { gd.wetVis[c] = Math.max(0, gd.wetVis[c] - dt / 0.2); }
+    }
+    gd.dying = gd.dying.filter((d) => S.time - d.t < 0.12);
+    if (gd.stampT >= 0) gd.stampT += dt;
+    if (gd.pulseT >= 0) gd.pulseT += dt;
+  }
+
+  // ---------- draw ----------
+  const ease = (k) => k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+  function draw() {
+    ctx.save();
+    if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+    if (bg) ctx.drawImage(bg, 0, 0, W, H); else { ctx.fillStyle = C.vellum; ctx.fillRect(0, 0, W, H); }
+    const by = boardY();
+    if (S.phase === 'slide' && (S.mode === 'play' || S.mode === 'title')) {
+      const k = ease(Math.min(1, S.phaseT / 0.45));
+      // the sheets slide through a window between the scale bar and the plan furniture
+      const top = S.mode === 'title' ? Lay.panelY + Lay.panelH + 8 : scaleBarY() + 34, bot = S.mode === 'title' ? H : titleBlock().y0 - 12;
+      ctx.save(); ctx.beginPath(); ctx.rect(0, top, W, bot - top); ctx.clip();
+      if (out) drawBoard(out, Lay.bx, by - k * (by + Lay.S + 30 - top), false);
+      drawBoard(cur, Lay.bx, by + (1 - k) * (bot - by + 20), true);
+      ctx.restore();
+    } else if (cur) drawBoard(cur, Lay.bx, by, false);
+
+    for (const f of fx) {
+      ctx.globalAlpha = Math.max(0, f.life / f.max); ctx.strokeStyle = C.spray; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(f.x, f.y, 2.5, f.a - 1, f.a + 1); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    for (const f of fingers) {
+      ctx.globalAlpha = 0.6 * (1 - f.t / 0.5); ctx.strokeStyle = C.graphite; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 18 * (f.hold ? 1.15 : 1), 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    if (press && !press.held && S.mode === 'play') {
+      const k = Math.min(1, (performance.now() - press.t) / 300);
+      if (k > 0.15) {
+        ctx.strokeStyle = C.pencil; ctx.lineWidth = 2; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.arc(press.x, press.y, 26, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke();
+      }
+    }
+    if (S.mode === 'title') drawTitle();
+    else { drawHud(); drawFurniture(); }
+    if (S.mode === 'over') drawOver();
+    if (S.mode === 'paused') drawPaused();
+    ctx.restore();
+  }
+
+  function drawBoard(gd, bx, by, incoming) {
+    const n = gd.n, S2 = Lay.S, cs = S2 / n, T = gd.G.type;
+    if (incoming) { ctx.fillStyle = C.under; ctx.fillRect(bx - 14, by - 14, S2 + 28, S2 + 28); }
+    ctx.fillStyle = C.shadow; ctx.fillRect(bx + 6, by + 6, S2, S2);
+    ctx.fillStyle = C.vellum; ctx.fillRect(bx, by, S2, S2);
+    const fail = S.mode === 'over' && gd === cur;
+    // marker lawn
+    for (let c = 0; c < gd.N; c++) {
+      const t = T[c]; if (t !== DL.GRASS && t !== DL.CACTUS) continue;
+      const x = bx + (c % n) * cs, y = by + ((c / n) | 0) * cs, wv = gd.wetVis[c], sw = gd.swipe[c];
+      if (!(wv >= 1 && sw >= 1)) D.marker(ctx, x, y, cs, C.straw, C.strawS, gd.jS[c], 1);
+      if (wv > 0) {
+        if (sw < 1) { ctx.save(); ctx.beginPath(); ctx.rect(x - 4, y - 4, (cs + 8) * sw, cs + 8); ctx.clip(); }
+        D.marker(ctx, x, y, cs, C.grass, C.grassS, gd.jG[c], wv);
+        if (sw < 1) ctx.restore();
+      }
+      const age = S.time - gd.arrive[c];
+      if (age >= 0 && age < 0.4) { ctx.globalAlpha = 0.6 * (1 - age / 0.4); ctx.fillStyle = C.mist; ctx.fillRect(x, y, cs, cs); ctx.globalAlpha = 1; }
+      if (fail && wv < 0.5) {
+        const k = Math.max(0, Math.min(1, (S.failT - ((c / n) | 0) / n * 0.5) / 0.1));
+        if (k > 0) D.marker(ctx, x, y, cs, C.burnt, C.burnt, gd.jX[c], k);
+      }
+    }
+    // linework
+    ctx.strokeStyle = C.graphite; ctx.globalAlpha = 0.55; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 1; i < n; i++) { const p = Math.round(i * cs) + 0.5; ctx.moveTo(bx + p, by); ctx.lineTo(bx + p, by + S2); ctx.moveTo(bx, by + p); ctx.lineTo(bx + S2, by + p); }
+    ctx.stroke(); ctx.globalAlpha = 1;
+    ctx.lineWidth = 2.5; ctx.strokeRect(bx, by, S2, S2);
+    // blocks and cacti
+    const ev = gd.ev;
+    for (let c = 0; c < gd.N; c++) {
+      const t = T[c]; if (t === DL.GRASS) continue;
+      const cx = bx + (c % n + 0.5) * cs, cy = by + (((c / n) | 0) + 0.5) * cs;
+      if (t === DL.HEDGE) D.hedge(ctx, cx, cy, cs, gd.shrub[c]);
+      else if (t === DL.STONE) D.stone(ctx, cx, cy, cs, gd.G.num[c], !!ev.exact[c], gd.jS[c]);
+      else if (t === DL.CACTUS) {
+        const wet = ev.wetCacti.indexOf(c) >= 0 ? 1 : 0;
+        D.cactus(ctx, cx, cy, cs, wet, gd.wob[c] > 0 ? Math.sin(gd.wob[c] * 60) * 2 : 0);
+      }
+    }
+    // stakes
+    for (let c = 0; c < gd.N; c++) if (gd.stake[c] && !gd.spr[c]) D.stake(ctx, bx + (c % n + 0.5) * cs, by + (((c / n) | 0) + 0.5) * cs, cs, gd.jX[c]);
+    // spray lines
+    const pulse = gd.pulseT >= 0 && gd.pulseT < 0.35 ? Math.sin(gd.pulseT / 0.35 * Math.PI) : 0;
+    ctx.lineWidth = 2 + 2 * pulse; ctx.strokeStyle = C.spray; ctx.setLineDash([5, 5]); ctx.lineDashOffset = -S.time * 30; ctx.lineCap = 'butt';
+    ctx.beginPath();
+    const ticks = [];
+    for (let c = 0; c < gd.N; c++) {
+      if (!gd.spr[c]) continue;
+      const cx = bx + (c % n + 0.5) * cs, cy = by + (((c / n) | 0) + 0.5) * cs, r = gd.P.reach[c];
+      const grow = (S.time - gd.sprT[c]) * 16;
+      for (let d = 0; d < 4; d++) {
+        if (!r[d]) continue;
+        const len = Math.min(r[d] + 0.38, grow);
+        if (len <= 0.3) continue;
+        const dx = DIRS[d][0], dy = DIRS[d][1];
+        ctx.moveTo(cx + dx * cs * 0.32, cy + dy * cs * 0.32); ctx.lineTo(cx + dx * cs * len, cy + dy * cs * len);
+        for (let k = 2; k <= r[d] && k <= grow; k += 2) ticks.push(cx + dx * cs * k, cy + dy * cs * k, Math.atan2(dy, dx));
+      }
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.lineWidth = 1.5; ctx.lineCap = 'round'; ctx.beginPath();
+    for (let i = 0; i < ticks.length; i += 3) {
+      const r = cs * 0.13, a = ticks[i + 2];
+      ctx.moveTo(ticks[i] + Math.cos(a - 0.9) * r, ticks[i + 1] + Math.sin(a - 0.9) * r);
+      ctx.arc(ticks[i], ticks[i + 1], r, a - 0.9, a + 0.9);
+    }
+    ctx.stroke();
+    // clash lines in red pencil
+    if (ev.clashes.length) {
+      ctx.strokeStyle = C.red; ctx.lineWidth = 2.2; ctx.setLineDash([5, 4]); ctx.beginPath();
+      for (const [a, b] of ev.clashes) {
+        const [ax, ay] = cellCenter(gd, a, bx, by), [bx2, by2] = cellCenter(gd, b, bx, by);
+        ctx.moveTo(ax, ay); ctx.lineTo(bx2, by2);
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    // sprinkler heads
+    const rot = gd.solved ? 0 : S.time * Math.PI * 2 / 3;
+    for (let c = 0; c < gd.N; c++) {
+      if (!gd.spr[c]) continue;
+      const age = S.time - gd.sprT[c];
+      let sc = 1;
+      if (age < 0.18) { const k = age / 0.18; sc = k < 0.6 ? 0.6 + (1.08 - 0.6) * (k / 0.6) : 1.08 - 0.08 * ((k - 0.6) / 0.4); }
+      const [x, y] = cellCenter(gd, c, bx, by);
+      D.sprinkler(ctx, x, y, cs, rot + c, sc);
+    }
+    for (const d of gd.dying) { const [x, y] = cellCenter(gd, d.c, bx, by); D.sprinkler(ctx, x, y, cs, rot, 1 - (S.time - d.t) / 0.12); }
+    // redlines
+    const rr = new Set();
+    for (const [a, b] of ev.clashes) { rr.add(a); rr.add(b); }
+    ev.over.forEach((s) => rr.add(s)); ev.wetCacti.forEach((k) => rr.add(k));
+    for (const c of rr) { const [x, y] = cellCenter(gd, c, bx, by); D.redRing(ctx, x, y, cs * 0.44, gd.ring[c]); }
+    if (cactusRingT >= 0 && gd === cur) {
+      for (const k of gd.P.cacti) { const [x, y] = cellCenter(gd, k, bx, by); ctx.globalAlpha = Math.min(1, (2 - cactusRingT) * 2); D.redRing(ctx, x, y, cs * 0.5, gd.ring[k] + cactusRingT * 0.1, C.pencil); ctx.globalAlpha = 1; }
+    }
+    // approved stamp
+    if (gd.stampT >= 0) {
+      const k = Math.min(1, gd.stampT / 0.18), sc = 1.4 - 0.4 * (1 - Math.pow(1 - k, 3));
+      ctx.save(); ctx.translate(bx + S2 / 2, by + S2 / 2); ctx.rotate(-8 * Math.PI / 180); ctx.scale(sc, sc);
+      ctx.globalAlpha = 0.9 * Math.min(1, k * 1.5);
+      const w = S2 * 0.68, h = S2 * 0.2;
+      ctx.fillStyle = 'rgba(232,237,238,0.55)'; ctx.fillRect(-w / 2, -h / 2, w, h);
+      ctx.strokeStyle = C.red; ctx.lineWidth = 3; ctx.strokeRect(-w / 2, -h / 2, w, h);
+      ctx.lineWidth = 1.2; ctx.strokeRect(-w / 2 + 5, -h / 2 + 5, w - 10, h - 10);
+      const em = D.fitEm('APPROVED', h * 0.5, w - 30);
+      D.text(ctx, 'APPROVED', 0, em * 0.36, em, { align: 'center', color: C.red });
+      ctx.restore();
+    }
+  }
+
+  function pad2(v) { return v < 10 ? '0' + v : String(v); }
+  function fmtMult(m) { return (Math.round(m * 100) / 100).toString(); }
+  function titleBlock() {
+    const PW = Lay.PW, OX = Lay.OX;
+    const x0 = OX + 0.52 * PW, x1 = OX + 0.94 * PW, y0 = 0.88 * H - Lay.sb * 0.5, y1 = 0.95 * H - Lay.sb * 0.5;
+    return { x0, x1, y0, y1, qx: x1 - Math.min(38, (x1 - x0) * 0.24) };
+  }
+
+  function scaleBarY() { return Math.max(0.135 * H, Lay.st + 78); }
+  function drawHud() {
+    if (!run) return;
+    const st = Lay.st, PW = Lay.PW, OX = Lay.OX;
+    const n = cur ? cur.n : 5;
+    D.text(ctx, 'PLOT ' + pad2(run.g), Lay.lx, st + 30, 15, { color: C.graphite });
+    D.text(ctx, n + ' X ' + n, Lay.lx, st + 50, 12, { color: C.pencil });
+    const sx = OX + PW - 16;
+    D.text(ctx, String(Math.round(run.disp)), sx, st + 44, 34, { align: 'right', color: C.graphite });
+    D.text(ctx, 'BEST ' + best, sx, st + 66, 11, { align: 'right', color: C.pencil });
+    // sun clock as a drafting scale bar
+    const x0 = OX + 0.10 * PW, x1 = OX + 0.94 * PW, y = scaleBarY(), bw = x1 - x0, rowA = 9, rowB = 6;
+    const low = run.clock < 15, k = Math.max(0, Math.min(1, run.clock / 120));
+    ctx.fillStyle = C.vellum; ctx.fillRect(x0, y, bw, rowA + rowB);
+    if (k > 0) {
+      ctx.globalAlpha = 0.85; ctx.fillStyle = low ? C.red : C.spray; ctx.fillRect(x0, y, bw * k, rowA);
+      ctx.globalAlpha = 0.3; ctx.strokeStyle = low ? '#a52a23' : '#1d86aa'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+      ctx.beginPath(); for (let sx2 = x0 + 6; sx2 < x0 + bw * k - 3; sx2 += 9) { ctx.moveTo(sx2, y + rowA - 1); ctx.lineTo(sx2 + 4, y + 1); } ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = C.graphite;
+    for (let i = 0; i < 12; i += 2) ctx.fillRect(x0 + bw * i / 12, y + rowA, bw / 12, rowB);
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1.2; ctx.strokeRect(x0, y, bw, rowA + rowB);
+    ctx.beginPath(); ctx.moveTo(x0, y + rowA); ctx.lineTo(x1, y + rowA); ctx.stroke();
+    for (const v of [0, 30, 60, 90, 120]) D.text(ctx, String(v), x0 + bw * v / 120, y + rowA + rowB + 13, 9, { align: 'center', color: C.pencil });
+    // sun
+    let sr = 8;
+    if (low && S.mode === 'play') { const f = run.clock < 5 ? 2 : 1; sr *= 1 + 0.18 * Math.max(0, Math.sin(S.time * Math.PI * 2 * f)); }
+    if (S.mode === 'over') sr *= 1 + Math.min(1, S.failT / 0.6) * 0.6;
+    D.sun(ctx, OX + Math.max(0.05 * PW, 16), y + (rowA + rowB) / 2, sr);
+    for (const f of flyers) {
+      ctx.globalAlpha = 1 - f.t / 0.9;
+      D.text(ctx, '-4', x0 + bw * k + 6, y - 4 - f.t * 34, 14, { color: C.red });
+    }
+    ctx.globalAlpha = 1;
+    // rule strip
+    if (S.mode === 'play') {
+      const ry = Lay.by + Lay.S + 0.025 * H + 14;
+      let msg = '', col = C.graphite;
+      if (cur && cur.ev.keys.length && !cur.solved) { msg = BREAK_MSG[cur.ev.keys[0][0]]; col = C.red; }
+      else if (tips.length && S.phase === 'solve') { msg = TIPS[tips[0]]; col = C.graphite; }
+      else if (genIter && S.phase === 'stamp' && S.phaseT > 0.9) { msg = 'DRAFTING THE NEXT PLOT...'; col = C.pencil; }
+      if (msg) {
+        // fit the strip between the board and the plan furniture (2 lines max on short screens)
+        const room = titleBlock().y0 - 10 - (ry - 12);
+        let em = 14, lines = D.wrap(msg, em, PW - 28);
+        while (em > 10 && (lines.length > 3 || (lines.length - 1) * 22 + 14 > room)) { em -= 0.5; lines = D.wrap(msg, em, PW - 28); }
+        const fade = tips.length && col === C.graphite ? Math.min(1, tipT * 4) : 1;
+        ctx.globalAlpha = fade;
+        lines.forEach((ln, i) => D.text(ctx, ln, OX + PW / 2, ry + i * em * 1.55, D.fitEm(ln, em, PW - 28), { align: 'center', color: col }));
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+  const TIPS = [
+    'TAP GRASS TO PLACE A SPRINKLER. TAP IT AGAIN TO REMOVE IT.',
+    'IT SPRAYS UP, DOWN, LEFT AND RIGHT UNTIL A HEDGE, STONE OR EDGE.',
+    'EVERY SQUARE OF GRASS MUST BE WATERED.',
+    'TWO SPRINKLERS MUST NEVER SPRAY EACH OTHER.',
+    "A STONE'S NUMBER IS HOW MANY SPRINKLERS TOUCH ITS SIDES.",
+    'KEEP THE CACTUS DRY: NO SPRAY MAY REACH IT.'
+  ];
+
+  function drawFurniture() {
+    const PW = Lay.PW, OX = Lay.OX, sbo = Lay.sb * 0.5;
+    // north arrow
+    const ax = OX + 0.10 * PW, ay = 0.92 * H - sbo, h = Math.max(22, 0.06 * PW);
+    ctx.strokeStyle = C.pencil; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(ax, ay, h * 0.45, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(ax, ay + h / 2); ctx.lineTo(ax, ay - h / 2); ctx.stroke();
+    ctx.fillStyle = C.graphite; ctx.beginPath(); ctx.moveTo(ax, ay - h / 2); ctx.lineTo(ax + h * 0.22, ay + h * 0.05); ctx.lineTo(ax, ay - h * 0.08); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(ax, ay - h / 2); ctx.lineTo(ax - h * 0.22, ay + h * 0.05); ctx.lineTo(ax, ay - h * 0.08); ctx.stroke();
+    D.text(ctx, 'N', ax, ay - h / 2 - 5, 11, { align: 'center' });
+    // legend
+    const tb = titleBlock();
+    const lgx = OX + 0.21 * PW, ly0 = tb.y0 + 14, ly1 = tb.y1 - 6, ls = 24;
+    D.sprinkler(ctx, lgx, ly0 - 4, ls, S.time * 2, 1);
+    const lgw = tb.x0 - (lgx + 13) - 8, lem = Math.min(D.fitEm('TAP: SPRINKLER', 9, lgw), 9);
+    D.text(ctx, 'TAP: SPRINKLER', lgx + 13, ly0, lem, { color: C.pencil });
+    D.stake(ctx, lgx, ly1 - 4, ls, { r: [0.3, -0.2, 0.4, 0.1] });
+    D.text(ctx, 'HOLD: STAKE', lgx + 13, ly1, lem, { color: C.pencil });
+    // title block
+    const { x0, x1, y0, y1, qx } = tb, rh = (y1 - y0) / 3;
+    ctx.fillStyle = C.vellum; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1.5; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.lineWidth = 0.8; ctx.beginPath();
+    ctx.moveTo(x0, y0 + rh); ctx.lineTo(qx, y0 + rh); ctx.moveTo(x0, y0 + 2 * rh); ctx.lineTo(qx, y0 + 2 * rh); ctx.moveTo(qx, y0); ctx.lineTo(qx, y1);
+    ctx.stroke();
+    const tw = qx - x0 - 10;
+    const rowText = (str, row, maxEm, col) => {
+      const em = D.fitEm(str, Math.min(maxEm, rh * 0.8), tw);
+      D.text(ctx, str, x0 + 5, y0 + row * rh + (rh + em * 0.72) / 2, em, { color: col });
+    };
+    rowText('DEWPLOT', 0, 14, C.graphite);
+    rowText('SHEET ' + pad2(run ? run.g : 1), 1, 11, C.pencil);
+    const showGain = run && run.gainT >= 0 && run.gainT < 1.6;
+    if (showGain) {
+      const k = Math.min(1, run.gainT / 0.6);
+      rowText('+' + Math.round(run.gain * k), 2, 11, C.red);
+    } else {
+      const m = run ? 1 + 0.25 * Math.min(8, run.streak) : 1;
+      rowText('CLEAN X' + fmtMult(m), 2, 11, run && run.streak ? C.grassS : C.pencil);
+    }
+    D.text(ctx, '?', (qx + x1) / 2, (y0 + y1) / 2 + 7, 19, { align: 'center' });
+  }
+
+  function sheet(x, y, w, h) {
+    ctx.fillStyle = C.shadow; ctx.fillRect(x + 6, y + 6, w, h);
+    ctx.fillStyle = C.vellum; ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1.8; ctx.strokeRect(x, y, w, h);
+    ctx.lineWidth = 0.8; ctx.strokeRect(x + 5, y + 5, w - 10, h - 10);
+  }
+
+  function drawTitle() {
+    const PW = Lay.PW, OX = Lay.OX;
+    const w = Math.min(PW - 24, 420), x = OX + (PW - w) / 2, y = Lay.panelY, h = Lay.panelH;
+    sheet(x, y, w, h);
+    const em = Math.min(52, (w - 40) / 5.6, (h - 46) / 0.72);
+    const base = y + 16 + em * 0.72;
+    D.text(ctx, 'DEWPLOT', OX + PW / 2, base, em, { align: 'center', t: S.titleT - 0.2 });
+    const lw = D.measure('DEWPLOT', em);
+    const lk = Math.max(0, Math.min(1, (S.titleT - 0.2 - D.strokeCount('DEWPLOT') * 0.04) / 0.3));
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(OX + PW / 2 - lw / 2, base + 9); ctx.lineTo(OX + PW / 2 - lw / 2 + lw * lk, base + 9); ctx.stroke();
+    const sub = 'A WATERING PLAN AGAINST THE SUN';
+    D.text(ctx, sub, OX + PW / 2, base + 28, D.fitEm(sub, 12, w - 24), { align: 'center', color: C.pencil, alpha: lk });
+    const fy = Math.min(0.935 * H - Lay.sb * 0.5, H - 18);
+    if (best > 0) D.text(ctx, 'BEST ' + best, OX + PW / 2, fy - 30, 11, { align: 'center', color: C.pencil });
+    ctx.globalAlpha = 0.55 + 0.45 * Math.sin(S.titleT * 3.2) * Math.sin(S.titleT * 3.2);
+    D.text(ctx, 'TAP TO WATER', OX + PW / 2, fy, 15, { align: 'center' });
+    ctx.globalAlpha = 1;
+  }
+
+  function drawOver() {
+    if (S.failT < 0.6) return;
+    const kA = Math.min(1, (S.failT - 0.6) / 0.25);
+    ctx.globalAlpha = 0.55 * kA; ctx.fillStyle = C.vellum; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+    const PW = Lay.PW, OX = Lay.OX;
+    const w = Math.min(PW - 28, 360), x = OX + (PW - w) / 2;
+    const thRows = Math.ceil(Math.min(12, run.thumbs.length) / 6) || 1;
+    const h = Math.min(H - Lay.st - 40, 168 + 5 * 28 + thRows * 38 + 70), y = Math.max(Lay.st + 20, (H - h) / 2 - 10);
+    const slide = (1 - Math.pow(1 - kA, 3)) * 30;
+    ctx.save(); ctx.translate(0, 30 - slide); ctx.globalAlpha = kA;
+    sheet(x, y, w, h);
+    const t = S.failT - 0.75, cx = x + w / 2;
+    let yy = y + 44;
+    const hem = Math.min(24, D.fitEm('THE LAWN WENT', 24, w - 40));
+    D.text(ctx, 'THE LAWN WENT', cx, yy, hem, { align: 'center', t });
+    D.text(ctx, 'TO STRAW', cx, yy + hem + 8, hem, { align: 'center', t: t - D.strokeCount('THE LAWN WENT') * 0.04 });
+    yy += hem + 22;
+    ctx.strokeStyle = C.graphite; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + 18, yy); ctx.lineTo(x + w - 18, yy); ctx.stroke();
+    // score
+    yy += 50;
+    const sc = String(run.score), sw = D.measure(sc, 34);
+    D.text(ctx, sc, cx, yy, 34, { align: 'center' });
+    if (S.newBest) {
+      const rk = Math.max(0, Math.min(1, (S.failT - 1.2) / 0.4));
+      if (rk > 0) {
+        ctx.save(); ctx.beginPath(); ctx.rect(x, y, w * (0.2 + rk * 0.8), h); ctx.clip();
+        ctx.save(); ctx.translate(cx, yy - 12); ctx.scale(Math.max(1, (sw + 30) / 60), 1); D.redRing(ctx, 0, 0, 30, 0.3); ctx.restore();
+        ctx.restore();
+        D.text(ctx, 'NEW BEST', Math.min(cx + sw / 2 + 24, x + w - 16 - D.measure('NEW BEST', 11)), yy - 30, 11, { color: C.red, t: (S.failT - 1.4) });
+      }
+    }
+    yy += 22;
+    const mm = Math.floor(run.time / 60), ss = Math.floor(run.time % 60);
+    const rows = [['BEST', String(best)], ['GARDENS SOLVED', String(run.solved)], ['CLEAN GARDENS', String(run.cleanCount)], ['LONGEST CLEAN STREAK', String(run.longest)], ['TIME', mm + ':' + pad2(ss)]];
+    const rh = Math.min(28, (h - (yy - y) - thRows * 38 - 70) / rows.length);
+    for (const [k, v] of rows) {
+      ctx.strokeStyle = C.pencil; ctx.lineWidth = 0.8; ctx.beginPath(); ctx.moveTo(x + 18, yy); ctx.lineTo(x + w - 18, yy); ctx.stroke();
+      D.text(ctx, k, x + 22, yy + rh * 0.5 + 5, D.fitEm(k, 11, w * 0.62), { color: C.pencil });
+      D.text(ctx, v, x + w - 22, yy + rh * 0.5 + 6, 14, { align: 'right' });
+      yy += rh;
+    }
+    ctx.strokeStyle = C.pencil; ctx.beginPath(); ctx.moveTo(x + 18, yy); ctx.lineTo(x + w - 18, yy); ctx.stroke();
+    // thumbnails of solved gardens
+    yy += 14;
+    const th = run.thumbs.slice(0, 12), per = 6, tsz = Math.min(30, (w - 40 - (per - 1) * 8) / per);
+    th.forEach((tb, i) => {
+      const r = Math.floor(i / per), col = i % per, cnt = Math.min(per, th.length - r * per);
+      const tx = cx - (cnt * tsz + (cnt - 1) * 8) / 2 + col * (tsz + 8), ty = yy + r * (tsz + 8);
+      const q = tsz / tb.n;
+      ctx.fillStyle = C.shadow; ctx.fillRect(tx + 2, ty + 2, tsz, tsz);
+      for (let c = 0; c < tb.n * tb.n; c++) {
+        const t2 = tb.type[c];
+        ctx.fillStyle = t2 === DL.GRASS ? C.grass : t2 === DL.CACTUS ? C.pot : t2 === DL.STONE ? C.stoneEdge : C.hedge;
+        ctx.fillRect(tx + (c % tb.n) * q, ty + Math.floor(c / tb.n) * q, Math.ceil(q), Math.ceil(q));
+      }
+      ctx.strokeStyle = C.graphite; ctx.lineWidth = 1; ctx.strokeRect(tx, ty, tsz, tsz);
+    });
+    if (!th.length) D.text(ctx, 'NO GARDENS SOLVED', cx, yy + 14, 10, { align: 'center', color: C.pencil });
+    if (S.t > 0.75) {
+      ctx.globalAlpha = kA * (0.55 + 0.45 * Math.abs(Math.sin(S.t * 3)));
+      const msg = 'TAP TO DRAW A NEW PLAN';
+      D.text(ctx, msg, cx, y + h - 22, D.fitEm(msg, 14, w - 36), { align: 'center' });
+    }
+    ctx.restore();
+  }
+
+  function drawPaused() {
+    S.pauseT += 1 / 60;
+    ctx.globalAlpha = 0.6; ctx.fillStyle = C.vellum; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+    const PW = Lay.PW, OX = Lay.OX, w = Math.min(PW - 60, 280), h = 130, x = OX + (PW - w) / 2, y = H * 0.38;
+    sheet(x, y, w, h);
+    D.text(ctx, 'PAUSED', x + w / 2, y + 60, 28, { align: 'center', t: S.pauseT });
+    D.text(ctx, 'TAP TO GO ON', x + w / 2, y + 98, 13, { align: 'center', color: C.pencil });
+  }
+
+  // ---------- boot ----------
+  cur = titleGarden();
+  queueGen(4 + ((Math.random() * 3) | 0));
+  demoNextAt = 0.8;
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (S.mode !== 'paused') update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: () => ({ mode: S.mode, score: run ? run.score : 0, garden: run ? run.g : 0, clock: run ? +run.clock.toFixed(1) : 0, phase: S.phase }),
+    demo: (on) => {
+      auto = !!on;
+      if (!auto) return;
+      if (S.mode === 'title' || S.mode === 'over') startRun();
+      if (S.mode === 'paused') S.mode = 'play';
+      if (run && run.g === 1 && run.solved === 0) fastForward();
+      demoNextAt = S.time + 0.4;
+    },
+    clock: (v) => { if (DEBUG && run) run.clock = v; },
+    dbg: () => ({ g: run && run.g, n: cur && cur.n, sol: cur && cur.G.sol.length, logical: cur && cur.G.logical, streak: run && run.streak, gen: !!genIter, next: !!nextG })
+  };
+})();
+</script>
+</body>
+</html>

@@ -160,5 +160,15 @@
     "added": "2026-12-05",
     "accent": "#e8731c",
     "status": "built"
+  },
+  {
+    "slug": "dewplot",
+    "name": "Dewplot",
+    "tagline": "Place sprinklers. Wet every square. Beat the sun.",
+    "genre": "sprinkler-coverage logic puzzle",
+    "bundleId": "com.thomaslucido.dewplot",
+    "added": "2026-12-07",
+    "accent": "#3e9b57",
+    "status": "built"
   }
 ]
