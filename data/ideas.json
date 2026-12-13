@@ -158,5 +158,15 @@
     "slug": "dewplot",
     "status": "built",
     "why": "QA PASS first round (validate OK, playtest PASS ~62fps, demo reached garden 11 with no errors). Logic deduction is not in the last 6 genres; line-of-sight coverage with cacti and a draining sun clock is its own game, not a region one-per-row puzzle. Landscape-architect marker plan on drafting vellum with single-stroke lettering is a new look for the studio. Designer dropped first name Sprinklot as too close to existing apps; orchestrator swapped the keyword \"light up\" for \"puzzle\"."
+  },
+  {
+    "date": "2026-12-12",
+    "trend": "territory capture by trail",
+    "evidence": "Scout 2026-12-12: territory-capture io games on Apple's year-end lists; only one chart snapshot (2026-12-03) available, so evidence is low to medium confidence.",
+    "concept": "Steer a frost tip across dawn window glass; close threads to freeze pockets while running water drops melt open threads and thaw frost. Lasso drops to freeze them into beads. Rising coverage targets per morning.",
+    "name": "Fernlace",
+    "slug": "fernlace",
+    "status": "built",
+    "why": "QA passed first round; original single-player frost-on-glass take with drop physics as the hazard."
   }
 ]

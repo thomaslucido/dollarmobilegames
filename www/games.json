@@ -170,5 +170,15 @@
     "added": "2026-12-07",
     "accent": "#3e9b57",
     "status": "built"
+  },
+  {
+    "slug": "fernlace",
+    "name": "Fernlace",
+    "tagline": "Trace the frost. Close the loop. Freeze the drops.",
+    "genre": "frost-trail territory capture arcade",
+    "bundleId": "com.thomaslucido.fernlace",
+    "added": "2026-12-12",
+    "accent": "#6aa9d0",
+    "status": "built"
   }
 ]

@@ -1,0 +1,1608 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#d9c9bf">
+<title>Fernlace</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#c4c4cc;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;touch-action:none}
+  #safe{position:fixed;left:0;top:0;width:1px;height:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none}
+  #safeb{position:fixed;left:0;bottom:0;width:1px;height:env(safe-area-inset-bottom,0px);visibility:hidden;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="safe"></div><div id="safeb"></div>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  const kit = GameKit.init({ slug: 'fernlace', backColor: '#f7fbff' });
+  const cv = document.getElementById('c');
+  const FONT = 'ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", sans-serif';
+  const CELL = 4, COLS = 90, BW = 360, HUD = 56, RIMW = 3, TIP_SPEED = 300;
+  const GLASS = 0, THREAD = 1, FROST = 2, RIM = 3;
+  const TAU = Math.PI * 2;
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const irand = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+  const easeOut = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  function hash(i, j) { let h = (i * 374761393 + j * 668265263) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+  const font = (px) => `700 ${px}px ${FONT}`;
+  const mk = () => document.createElement('canvas');
+
+  // ---------- layout ----------
+  let W = 0, H = 0, DPR = 1, RD = 1, S = 1, ox = 0, oy = 0, safeTop = 0, safeBottom = 0, bandPx = 0;
+  let ROWS = 0, BH = 0, N = 0, extraRows = 0, maskRows = 0, rimCount = 0, playable = 1;
+  let cells, tIdx, revealAt, thawAt, comp, queue, distA, parA, stamp, stampId = 1;
+  let ctx = null;
+
+  // offscreen layers
+  const bgC = mk(), fernC = mk(), frostC = mk(), edgeC = mk(), maskC = mk(), shineC = mk(), fogC = mk(), hudC = mk(), ovC = mk(), bannerC = mk(), bokehC = mk();
+  const mctx = maskC.getContext('2d'), sctx = shineC.getContext('2d');
+  let maskImg = null, shineImg = null;
+
+  // ---------- game state ----------
+  const G = {
+    mode: 'title', phase: 'run', phaseT: 0, clock: 0, mt: 0, score: 0, morning: 1, chills: 3, beads: 0,
+    overT: 0, pauseT: 0, titleT: 0, shake: 0, flash: 0, warm: 0, frostAlpha: 1, newBest: false, best: kit.best(),
+    spawnAcc: 0, banner: 0, warned: 0, cover: 0, melts: 0
+  };
+  let P = null;                       // morning parameters
+  const tip = { x: 180, y: 600, tx: 180, ty: 600, cell: 0, anchor: -1, safe: 0, rot: 0, pop: 0, tickAcc: 0, vx: 0, vy: 0 };
+  let thread = [], threadPts = [], drops = [], beads = [], parts = [], pops = [], streaks = [], drips = [];
+  let maskDirty = true, edgeDirty = true, animUntil = 0, frameNo = 0, demo = false, fullCompose = true, animBox = null, lastEdge = -1;
+  function addBox(c0, r0, c1, r1) {
+    if (!animBox) animBox = [c0, r0, c1, r1];
+    else { animBox[0] = Math.min(animBox[0], c0); animBox[1] = Math.min(animBox[1], r0); animBox[2] = Math.max(animBox[2], c1); animBox[3] = Math.max(animBox[3], r1); }
+  }
+  const sparkles = [], bokeh = [];
+
+  function params(n) {
+    const tbl = [[70, 4, 2], [72, 5, 3], [74, 6, 3], [76, 7, 4], [78, 8, 4]];
+    const row = tbl[n - 1];
+    const fall = Math.min(150, 55 + 10 * (n - 1));
+    const extras = n === 3 ? [2] : n === 4 ? [3] : n === 5 ? [2, 2] : n >= 6 ? [3, 2, 2] : [];
+    return {
+      target: row ? row[0] : 80,
+      spawn: n <= 5 ? 2.8 * Math.pow(0.88, n - 1) : Math.max(0.9, 2.8 * Math.pow(0.88, n - 1)),
+      max: Math.min(12, 3 + n),
+      start: row ? row[2] : Math.min(6, 1 + n),
+      fall, run: 0.8 * fall, extras
+    };
+  }
+
+  // ---------- audio (own tiny synth, silent until the first tap) ----------
+  let AC = null, master = null, noiseBuf = null;
+  function audioUnlock() {
+    if (AC) { if (AC.state === 'suspended') AC.resume().catch(() => {}); return; }
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      master = AC.createGain(); master.gain.value = 0.9; master.connect(AC.destination);
+      const len = Math.floor(AC.sampleRate * 0.8); noiseBuf = AC.createBuffer(1, len, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { AC = null; }
+  }
+  function tone(f, dur, type, vol, delay, f2, attack) {
+    if (!AC) return;
+    try {
+      const t = AC.currentTime + (delay || 0), o = AC.createOscillator(), g = AC.createGain();
+      o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+      if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.04, t + (attack || 0.006));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(master); o.start(t); o.stop(t + dur + 0.03);
+    } catch (e) {}
+  }
+  function noise(dur, vol, freq, q, type, delay) {
+    if (!AC || !noiseBuf) return;
+    try {
+      const t = AC.currentTime + (delay || 0), s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+      s.buffer = noiseBuf; f.type = type || 'bandpass'; f.frequency.value = freq || 4000; f.Q.value = q || 1;
+      g.gain.setValueAtTime(vol || 0.04, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(f).connect(g).connect(master); s.start(t, Math.random() * 0.2); s.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  const sfx = {
+    tick(len) { tone(2200 + Math.min(1600, len * 3), 0.03, 'sine', 0.008); },
+    freeze(cells) {
+      const big = clamp(cells / 2500, 0, 1);
+      noise(0.12 + big * 0.25, 0.035 + big * 0.03, 5200, 0.8);
+      noise(0.08, 0.02, 9000, 1.5, 'highpass', 0.05);
+      [1318.5, 1661.2, 1975.5].forEach((f, k) => tone(f, 0.45 + big * 0.9, 'triangle', 0.016 + big * 0.01, k * 0.025));
+    },
+    bead(k) { const f = 1760 * Math.pow(2, (k * 2) / 12); tone(f, 0.5, 'sine', 0.045, k * 0.09); tone(f * 2.76, 0.25, 'sine', 0.012, k * 0.09); },
+    merge() { tone(300, 0.12, 'sine', 0.05, 0, 170); },
+    melt() { noise(0.35, 0.05, 1800, 0.6, 'lowpass'); tone(523, 0.22, 'triangle', 0.035, 0.02, 500); tone(392, 0.35, 'triangle', 0.035, 0.2, 360); },
+    clear() { [880, 1108.7, 1318.5].forEach((f, k) => { tone(f, 0.9, 'sine', 0.04, k * 0.2); tone(f * 2, 0.5, 'sine', 0.01, k * 0.2); }); },
+    over() { tone(147, 0.9, 'triangle', 0.06, 0, 130); noise(0.5, 0.02, 600, 0.7, 'lowpass'); },
+    tap() { tone(1400, 0.05, 'sine', 0.02); },
+    spawn() { tone(620, 0.12, 'sine', 0.008, 0, 760); }
+  };
+  function buzzDouble() { kit.buzz('heavy'); setTimeout(() => kit.buzz('heavy'), 130); }
+  function buzzLong() { kit.buzz('heavy'); setTimeout(() => kit.buzz('medium'), 90); setTimeout(() => kit.buzz('heavy'), 190); }
+
+  // ---------- layout + grid ----------
+  function measureSafe() {
+    safeTop = document.getElementById('safe').offsetHeight || 0;
+    safeBottom = document.getElementById('safeb').offsetHeight || 0;
+  }
+  function layout() {
+    measureSafe();
+    const availH = H - safeTop - safeBottom;
+    S = Math.min(W / BW, availH / (HUD + 560));
+    ox = (W - BW * S) / 2;
+    bandPx = safeTop + HUD * S;
+    oy = bandPx;
+    const rows = Math.max(110, Math.floor((availH - HUD * S) / S / CELL));
+    extraRows = Math.max(1, Math.ceil((H - (oy + rows * CELL * S)) / (CELL * S)) + 1);
+    RD = Math.min(DPR, 2);
+    const changed = rows !== ROWS;
+    if (changed) { ROWS = rows; allocGrid(); }
+    maskRows = ROWS + extraRows;
+    maskC.width = COLS; maskC.height = maskRows; shineC.width = COLS; shineC.height = maskRows;
+    maskImg = mctx.createImageData(COLS, maskRows); shineImg = sctx.createImageData(COLS, maskRows);
+    for (let k = 0; k < shineImg.data.length; k += 4) { shineImg.data[k] = 255; shineImg.data[k + 1] = 255; shineImg.data[k + 2] = 255; }
+    for (let k = 0; k < maskImg.data.length; k += 4) { maskImg.data[k] = 255; maskImg.data[k + 1] = 255; maskImg.data[k + 2] = 255; }
+    return changed;
+  }
+  function allocGrid() {
+    BH = ROWS * CELL; N = COLS * ROWS;
+    cells = new Uint8Array(N); tIdx = new Int32Array(N); revealAt = new Float32Array(N); thawAt = new Float32Array(N).fill(-99);
+    comp = new Int32Array(N); queue = new Int32Array(N); distA = new Int32Array(N); parA = new Int32Array(N); stamp = new Int32Array(N);
+    rimCount = 0;
+    for (let j = 0; j < ROWS; j++) for (let i = 0; i < COLS; i++) if (i < RIMW || j < RIMW || i >= COLS - RIMW || j >= ROWS - RIMW) rimCount++;
+    playable = N - rimCount;
+  }
+  const isRimCell = (i, j) => i < RIMW || j < RIMW || i >= COLS - RIMW || j >= ROWS - RIMW;
+  const cx = (i) => ((i % COLS) + 0.5) * CELL, cy = (i) => (Math.floor(i / COLS) + 0.5) * CELL;
+  const cellAt = (x, y) => clamp(Math.floor(y / CELL), 0, ROWS - 1) * COLS + clamp(Math.floor(x / CELL), 0, COLS - 1);
+  let frostCount = 0;
+
+  function resetBoard(decorative) {
+    const T = G.clock;
+    frostCount = 0;
+    for (let j = 0; j < ROWS; j++) for (let i = 0; i < COLS; i++) {
+      const k = j * COLS + i, e = Math.min(i, j, COLS - 1 - i, ROWS - 1 - j);
+      if (isRimCell(i, j)) { cells[k] = RIM; revealAt[k] = T + e * 0.06 + hash(i, j) * 0.08; }
+      else {
+        cells[k] = GLASS; revealAt[k] = 0;
+        if (decorative) {
+          const x = (i + 0.5) * CELL, y = (j + 0.5) * CELL;
+          const de = Math.min(x, BW - x, y, BH - y);
+          const wob = 52 + 26 * Math.sin(x * 0.045 + 1.3) * Math.cos(y * 0.031) + 18 * Math.sin(y * 0.09 + x * 0.02) + (j > ROWS * 0.7 ? 40 * smooth((j / ROWS - 0.7) / 0.3) : 0);
+          if (de < wob) { cells[k] = FROST; revealAt[k] = T + e * 0.01; frostCount++; }
+        }
+      }
+      thawAt[k] = -99; tIdx[k] = 0;
+    }
+    maskDirty = true; edgeDirty = true; fullCompose = true; animUntil = T + 0.6;
+  }
+
+  // ---------- pre-rendered layers ----------
+  function buildBackground() {
+    bgC.width = Math.ceil(W * RD); bgC.height = Math.ceil(H * RD);
+    const g = bgC.getContext('2d'); g.setTransform(RD, 0, 0, RD, 0, 0);
+    const gr = g.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, '#f3c7a2'); gr.addColorStop(0.18, '#efc6aa'); gr.addColorStop(0.5, '#c4c4cc'); gr.addColorStop(0.78, '#8193a6'); gr.addColorStop(1, '#6d8297');
+    g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    // low sun glow
+    const sun = g.createRadialGradient(W * 0.72, H * 0.2, 0, W * 0.72, H * 0.2, W * 0.9);
+    sun.addColorStop(0, 'rgba(255,232,204,0.75)'); sun.addColorStop(0.35, 'rgba(255,226,196,0.25)'); sun.addColorStop(1, 'rgba(255,226,196,0)');
+    g.fillStyle = sun; g.fillRect(0, 0, W, H);
+    // blurred tree line, lower third: stacks of soft dark blobs
+    const base = H * 0.7;
+    for (let k = 0; k < 46; k++) {
+      const x = (k / 45) * W * 1.1 - W * 0.05 + rand(-10, 10), h = rand(60, 170) * (W / 390), w = h * rand(0.28, 0.42);
+      const y = base - h * 0.45 + rand(-12, 12);
+      g.save(); g.translate(x, y); g.scale(w / h, 1);
+      const rg = g.createRadialGradient(0, 0, 0, 0, 0, h * 0.62);
+      rg.addColorStop(0, 'rgba(79,99,120,0.55)'); rg.addColorStop(0.55, 'rgba(79,99,120,0.3)'); rg.addColorStop(1, 'rgba(79,99,120,0)');
+      g.fillStyle = rg; g.beginPath(); g.arc(0, 0, h * 0.62, 0, TAU); g.fill(); g.restore();
+    }
+    const band = g.createLinearGradient(0, base - 40, 0, base + 90);
+    band.addColorStop(0, 'rgba(79,99,120,0)'); band.addColorStop(0.45, 'rgba(79,99,120,0.5)'); band.addColorStop(1, 'rgba(109,130,151,0)');
+    g.fillStyle = band; g.fillRect(0, base - 40, W, 130);
+    // snow in shade, faint lighter bank
+    const snow = g.createLinearGradient(0, base + 20, 0, H);
+    snow.addColorStop(0, 'rgba(160,176,194,0)'); snow.addColorStop(0.35, 'rgba(160,176,194,0.22)'); snow.addColorStop(1, 'rgba(109,130,151,0)');
+    g.fillStyle = snow; g.fillRect(0, base + 20, W, H - base);
+    // glass fog film
+    g.fillStyle = 'rgba(255,255,255,0.06)'; g.fillRect(0, 0, W, H);
+    // bokeh sprite
+    bokehC.width = bokehC.height = 128;
+    const b = bokehC.getContext('2d');
+    const bg2 = b.createRadialGradient(64, 64, 0, 64, 64, 64);
+    bg2.addColorStop(0, 'rgba(255,255,255,0.75)'); bg2.addColorStop(0.72, 'rgba(255,255,255,0.9)'); bg2.addColorStop(0.86, 'rgba(255,255,255,0.55)'); bg2.addColorStop(1, 'rgba(255,255,255,0)');
+    b.fillStyle = bg2; b.fillRect(0, 0, 128, 128);
+    bokeh.length = 0;
+    for (let k = 0; k < 13; k++) bokeh.push({ x: rand(0, W), y: rand(0, H * 0.75), r: rand(20, 60) * S, a: rand(0.18, 0.3), w: Math.random() < 0.5 ? 0 : 1, vx: rand(-2, 2), ph: rand(0, TAU) });
+  }
+
+  function buildFog() {
+    fogC.width = Math.ceil(W * RD); fogC.height = Math.ceil(H * RD);
+    const g = fogC.getContext('2d'); g.setTransform(RD, 0, 0, RD, 0, 0);
+    g.fillStyle = 'rgba(232,238,243,0.86)'; g.fillRect(0, 0, W, H);
+    for (let k = 0; k < 70; k++) {
+      const x = rand(0, W), y = rand(0, H), r = rand(30, 110), lite = Math.random() < 0.55;
+      const rg = g.createRadialGradient(x, y, 0, x, y, r);
+      rg.addColorStop(0, lite ? 'rgba(255,255,255,0.22)' : 'rgba(0,0,0,0.12)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.globalCompositeOperation = lite ? 'source-over' : 'destination-out';
+      g.fillStyle = rg; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    // condensation micro droplets
+    for (let k = 0; k < W * H / 160; k++) {
+      const x = rand(0, W), y = rand(0, H), r = rand(0.4, 1.6);
+      g.globalCompositeOperation = 'destination-out'; g.fillStyle = 'rgba(0,0,0,0.35)';
+      g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+      g.globalCompositeOperation = 'source-over'; g.fillStyle = 'rgba(255,255,255,0.5)';
+      g.beginPath(); g.arc(x - r * 0.3, y - r * 0.35, r * 0.35, 0, TAU); g.fill();
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  function buildFern() {
+    const UH = maskRows * CELL;
+    fernC.width = Math.ceil(BW * S * RD); fernC.height = Math.ceil(UH * S * RD);
+    frostC.width = fernC.width; frostC.height = fernC.height;
+    edgeC.width = fernC.width; edgeC.height = Math.ceil(BH * S * RD) + 2;
+    const g = fernC.getContext('2d'); const k = S * RD; g.setTransform(k, 0, 0, k, 0, 0);
+    g.fillStyle = 'rgba(233,243,248,0.70)'; g.fillRect(0, 0, BW, UH);
+    // cool shading and lighter haze
+    for (let n = 0; n < BW * UH / 1600; n++) {
+      const x = rand(0, BW), y = rand(0, UH), r = rand(8, 34), cool = Math.random() < 0.6;
+      const rg = g.createRadialGradient(x, y, 0, x, y, r);
+      rg.addColorStop(0, cool ? 'rgba(156,196,218,0.30)' : 'rgba(255,255,255,0.35)'); rg.addColorStop(1, 'rgba(156,196,218,0)');
+      g.fillStyle = rg; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    const paths = [new Path2D(), new Path2D(), new Path2D()];
+    function grow(x, y, a, len, lvl) {
+      const p = paths[lvl], step = lvl === 0 ? 1.6 : lvl === 1 ? 1.2 : 0.9;
+      const curl = rand(-0.02, 0.02) * (lvl === 0 ? 1 : 0.4);
+      p.moveTo(x, y);
+      let since = 0, next = lvl === 0 ? rand(4, 6) : rand(1.6, 2.4);
+      for (let s = 0; s < len; s += step) {
+        a += curl + rand(-0.05, 0.05) * (lvl === 0 ? 1 : 0.3);
+        x += Math.cos(a) * step; y += Math.sin(a) * step; p.lineTo(x, y);
+        since += step;
+        if (lvl < 2 && since >= next) {
+          since = 0; next = lvl === 0 ? rand(4, 6) : rand(1.6, 2.4);
+          const rem = 1 - s / len;
+          const ql = (lvl === 0 ? rand(5, 12) : rand(1.6, 3.4)) * (0.3 + 0.7 * rem);
+          grow(x, y, a + 1.047 + rand(-0.12, 0.12), ql, lvl + 1);
+          grow(x, y, a - 1.047 + rand(-0.12, 0.12), ql, lvl + 1);
+          p.moveTo(x, y);
+        }
+        if (lvl === 0 && Math.random() < 0.012 && s > 10) grow(x, y, a + (Math.random() < 0.5 ? 0.55 : -0.55), len * rand(0.3, 0.55), 0), p.moveTo(x, y);
+      }
+    }
+    const count = Math.round(BW * UH / 1100);
+    for (let n = 0; n < count; n++) grow(rand(-10, BW + 10), rand(-10, UH + 10), rand(0, TAU), rand(22, 70), 0);
+    const lw = [1.35 / k * RD, 0.95 / k * RD, 0.7 / k * RD];
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    g.save(); g.translate(0.45, 0.6);
+    g.strokeStyle = 'rgba(156,196,218,0.55)';
+    for (let l = 0; l < 3; l++) { g.lineWidth = lw[l] * 1.4; g.stroke(paths[l]); }
+    g.restore();
+    const al = [0.95, 0.85, 0.7];
+    for (let l = 0; l < 3; l++) { g.strokeStyle = `rgba(247,251,255,${al[l]})`; g.lineWidth = lw[l]; g.stroke(paths[l]); }
+    // baked tiny sparkle points
+    g.fillStyle = '#ffffff';
+    for (let n = 0; n < BW * UH / 300; n++) g.fillRect(rand(0, BW), rand(0, UH), 0.7 / k * RD, 0.7 / k * RD);
+    sparkles.length = 0;
+    for (let n = 0; n < Math.round(BW * BH / 2200); n++) sparkles.push({ x: rand(4, BW - 4), y: rand(4, BH - 4), ph: rand(0, TAU), sp: rand(0.6, 1.6), big: Math.random() < 0.2 });
+    maskDirty = true; edgeDirty = true; fullCompose = true;
+  }
+
+  // ---------- mask / frost layer ----------
+  function computeMask() {
+    const T = G.clock, md = maskImg.data, sd = shineImg.data;
+    const sweeping = G.phase === 'clear' && G.phaseT < 0.6;
+    const sweepRow = (G.phaseT / 0.45) * (ROWS + 12) - 6;
+    for (let i = 0; i < N; i++) {
+      const c = cells[i]; let a = 0, s = 0;
+      if (c >= FROST) {
+        const p = (T - revealAt[i]) / 0.16;
+        a = p >= 1 ? 1 : p <= 0 ? 0 : p;
+        if (p > -0.3 && p < 1.3) s = Math.sin((p + 0.3) / 1.6 * Math.PI) * 0.5;
+        if (sweeping) { const d = (Math.floor(i / COLS) - sweepRow) / 5; s = Math.max(s, Math.exp(-d * d) * 0.9); }
+      } else if (c === GLASS) {
+        const p = (T - thawAt[i]) / 0.45;
+        if (p >= 0 && p < 1) { a = 1 - easeOut(p); s = 0.6 * (1 - p); }
+      }
+      md[i * 4 + 3] = (a * 255) | 0; sd[i * 4 + 3] = (s * 255) | 0;
+    }
+    for (let i = N; i < COLS * maskRows; i++) { md[i * 4 + 3] = 255; sd[i * 4 + 3] = 0; }
+    mctx.putImageData(maskImg, 0, 0); sctx.putImageData(shineImg, 0, 0);
+  }
+  function updateFrostLayer() {
+    const T = G.clock;
+    const sweep = G.phase === 'clear' && G.phaseT < 0.7;
+    const active = T < animUntil || sweep;
+    // rime edges follow the real cells (drawn at once, the ferns grow in behind them), throttled
+    if (edgeDirty && (T - lastEdge > 0.12 || T < lastEdge)) { lastEdge = T; buildEdges(); if (!animBox) fullCompose = true; maskDirty = true; }
+    if (!maskDirty && !active && !animBox) return;
+    computeMask();
+    const g = frostC.getContext('2d');
+    const f = S * RD * CELL;
+    let x0 = 0, y0 = 0, w = frostC.width, h = frostC.height;
+    const full = fullCompose || sweep || !animBox;
+    if (!full) {
+      x0 = Math.max(0, Math.floor((animBox[0] - 2) * f)); y0 = Math.max(0, Math.floor((animBox[1] - 2) * f));
+      w = Math.min(frostC.width, Math.ceil((animBox[2] + 3) * f)) - x0; h = Math.min(frostC.height, Math.ceil((animBox[3] + 3) * f)) - y0;
+    }
+    g.save();
+    if (!full) { g.beginPath(); g.rect(x0, y0, w, h); g.clip(); }
+    g.globalCompositeOperation = 'copy'; g.imageSmoothingEnabled = true;
+    g.drawImage(fernC, x0, y0, w, h, x0, y0, w, h);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(maskC, 0, 0, COLS, maskRows, 0, 0, frostC.width, frostC.height);
+    g.globalCompositeOperation = 'source-over';
+    g.drawImage(edgeC, 0, 0);
+    g.restore();
+    maskDirty = false;
+    if (!active) { animBox = null; fullCompose = false; shineOn = false; }
+    else { shineOn = true; if (!sweep) fullCompose = false; }
+  }
+  let shineOn = false;
+  // marching squares rime line with bristling needle crystals
+  function buildEdges() {
+    edgeDirty = false;
+    const v = (i, j) => (i < 0 || j < 0 || i >= COLS || j >= ROWS) ? 1 : (cells[j * COLS + i] >= FROST ? 1 : 0);
+    const g = edgeC.getContext('2d'); const k = S * RD;
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, edgeC.width, edgeC.height); g.setTransform(k, 0, 0, k, 0, 0);
+    const line = new Path2D(), nd = new Path2D();
+    for (let j = -1; j < ROWS; j++) {
+      for (let i = -1; i < COLS; i++) {
+        const a = v(i, j), b = v(i + 1, j), c = v(i + 1, j + 1), d = v(i, j + 1);
+        const cs = a * 8 + b * 4 + c * 2 + d;
+        if (cs === 0 || cs === 15) continue;
+        const T = [(i + 1) * CELL, (j + 0.5) * CELL], R = [(i + 1.5) * CELL, (j + 1) * CELL], B = [(i + 1) * CELL, (j + 1.5) * CELL], L = [(i + 0.5) * CELL, (j + 1) * CELL];
+        let segs;
+        switch (cs) {
+          case 1: case 14: segs = [[L, B]]; break;
+          case 2: case 13: segs = [[B, R]]; break;
+          case 3: case 12: segs = [[L, R]]; break;
+          case 4: case 11: segs = [[T, R]]; break;
+          case 5: segs = [[L, T], [B, R]]; break;
+          case 6: case 9: segs = [[T, B]]; break;
+          case 7: case 8: segs = [[L, T]]; break;
+          case 10: segs = [[T, R], [L, B]]; break;
+        }
+        // frost centroid of this square
+        let fx = 0, fy = 0, fn = 0;
+        if (a) { fx += i; fy += j; fn++; } if (b) { fx += i + 1; fy += j; fn++; } if (c) { fx += i + 1; fy += j + 1; fn++; } if (d) { fx += i; fy += j + 1; fn++; }
+        fx = (fx / fn + 0.5) * CELL; fy = (fy / fn + 0.5) * CELL;
+        for (let s = 0; s < segs.length; s++) {
+          const p = segs[s][0], q = segs[s][1];
+          line.moveTo(p[0], p[1]); line.lineTo(q[0], q[1]);
+          const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+          let nx = -(q[1] - p[1]), ny = q[0] - p[0]; const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+          if ((mx - fx) * nx + (my - fy) * ny < 0) { nx = -nx; ny = -ny; }
+          const h = hash(i * 7 + s, j * 13), cnt = h < 0.35 ? 0 : h < 0.8 ? 1 : 2;
+          for (let m = 0; m < cnt; m++) {
+            const t = hash(i + m * 31, j - m * 17), ang = Math.atan2(ny, nx) + (hash(j + m, i - 5) - 0.5) * 1.4, ln = 2 + hash(i - m, j + 9) * 3;
+            const sx = p[0] + (q[0] - p[0]) * t, sy = p[1] + (q[1] - p[1]) * t;
+            const ex = sx + Math.cos(ang) * ln, ey = sy + Math.sin(ang) * ln;
+            nd.moveTo(sx, sy); nd.lineTo(ex, ey);
+            // tiny side barbs on longer needles
+            if (ln > 3.5) { const bx = sx + Math.cos(ang) * ln * 0.55, by = sy + Math.sin(ang) * ln * 0.55; nd.moveTo(bx, by); nd.lineTo(bx + Math.cos(ang + 1) * 1.3, by + Math.sin(ang + 1) * 1.3); nd.moveTo(bx, by); nd.lineTo(bx + Math.cos(ang - 1) * 1.3, by + Math.sin(ang - 1) * 1.3); }
+          }
+        }
+      }
+    }
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    g.strokeStyle = 'rgba(255,255,255,0.22)'; g.lineWidth = 4; g.stroke(line);
+    g.strokeStyle = 'rgba(156,196,218,0.35)'; g.lineWidth = 0.7; g.save(); g.translate(0.4, 0.6); g.stroke(nd); g.restore();
+    g.strokeStyle = 'rgba(255,255,255,0.95)'; g.lineWidth = 1.1; g.stroke(line);
+    g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = 0.55; g.stroke(nd);
+  }
+
+  // ---------- drops ----------
+  function blocked(x, y, r) {
+    if (x - r < 0 || x + r > BW || y - r < 0 || y + r > BH) return true;
+    const c0 = Math.floor((x - r) / CELL), c1 = Math.floor((x + r) / CELL), r0 = Math.floor((y - r) / CELL), r1 = Math.floor((y + r) / CELL), rr = r * r;
+    for (let j = r0; j <= r1; j++) {
+      const top = j * CELL, ny = y < top ? top : y > top + CELL ? top + CELL : y, dy2 = (ny - y) * (ny - y);
+      if (dy2 >= rr) continue;
+      const base = j * COLS;
+      for (let i = c0; i <= c1; i++) {
+        if (cells[base + i] < FROST) continue;
+        const l = i * CELL, nx = x < l ? l : x > l + CELL ? l + CELL : x;
+        if ((nx - x) * (nx - x) + dy2 < rr) return true;
+      }
+    }
+    return false;
+  }
+  function touchesThread(x, y, r) {
+    const c0 = Math.max(0, Math.floor((x - r) / CELL)), c1 = Math.min(COLS - 1, Math.floor((x + r) / CELL));
+    const r0 = Math.max(0, Math.floor((y - r) / CELL)), r1 = Math.min(ROWS - 1, Math.floor((y + r) / CELL)), rr = r * r;
+    for (let j = r0; j <= r1; j++) {
+      const top = j * CELL, ny = y < top ? top : y > top + CELL ? top + CELL : y, dy2 = (ny - y) * (ny - y);
+      if (dy2 >= rr) continue;
+      for (let i = c0; i <= c1; i++) {
+        if (cells[j * COLS + i] !== THREAD) continue;
+        const l = i * CELL, nx = x < l ? l : x > l + CELL ? l + CELL : x;
+        if ((nx - x) * (nx - x) + dy2 < rr) return (j * COLS + i) + 1;
+      }
+    }
+    return 0;
+  }
+  function pushOut(d) {
+    for (let it = 0; it < 6; it++) {
+      const x = d.x, y = d.y, r = d.r;
+      let px = 0, py = 0, pen = 0, hit = false;
+      const c0 = Math.max(0, Math.floor((x - r) / CELL)), c1 = Math.min(COLS - 1, Math.floor((x + r) / CELL));
+      const r0 = Math.max(0, Math.floor((y - r) / CELL)), r1 = Math.min(ROWS - 1, Math.floor((y + r) / CELL));
+      for (let j = r0; j <= r1; j++) for (let i = c0; i <= c1; i++) {
+        if (cells[j * COLS + i] < FROST) continue;
+        const l = i * CELL, t = j * CELL;
+        const nx = clamp(x, l, l + CELL), ny = clamp(y, t, t + CELL);
+        let dx = x - nx, dy = y - ny; const dd = Math.hypot(dx, dy);
+        if (dd >= r) continue;
+        hit = true;
+        if (dd < 0.001) { dx = x - (l + 2); dy = y - (t + 2); }
+        const l2 = Math.hypot(dx, dy) || 1; px += dx / l2 * (r - dd); py += dy / l2 * (r - dd); pen = Math.max(pen, r - dd);
+      }
+      if (!hit) return;
+      const pl = Math.hypot(px, py) || 1;
+      d.x = clamp(d.x + px / pl * Math.min(pen + 0.2, 3), d.r + 1, BW - d.r - 1);
+      d.y = clamp(d.y + py / pl * Math.min(pen + 0.2, 3), d.r + 1, BH - d.r - 1);
+    }
+  }
+  const speedMul = (d) => 1 + 0.15 * (d.size - 1);
+  function moveDrop(d, dt, t) {
+    if (blocked(d.x, d.y, d.r)) { pushOut(d); return; }
+    const m = speedMul(d), ox0 = d.x, oy0 = d.y;
+    const supported = blocked(d.x, d.y + 1.2, d.r);
+    if (!supported) {
+      let dy = P.fall * m * dt;
+      while (dy > 0) { const st = Math.min(1, dy); if (blocked(d.x, d.y + st, d.r)) break; d.y += st; dy -= st; }
+      const dx = 14 * Math.sin(t * 2.1 + d.seed) * dt;
+      if (!blocked(d.x + dx, d.y, d.r)) d.x += dx;
+      d.falling = true;
+    } else {
+      let dx = P.run * m * dt, flips = 0;
+      while (dx > 0 && flips < 2) { const st = Math.min(1, dx) * d.dir; if (blocked(d.x + st, d.y, d.r)) { d.dir = -d.dir; flips++; } else { d.x += st; dx -= 1; } }
+      d.stuck = flips >= 2;
+      d.falling = false;
+    }
+    d.vx = (d.x - ox0) / Math.max(dt, 1e-4); d.vy = (d.y - oy0) / Math.max(dt, 1e-4);
+  }
+  function makeDrop(x, y, size, delay) {
+    return { x, y, size, r: 4 + 2.5 * size, st: -(delay || 0), live: false, seed: rand(0, TAU), dir: Math.random() < 0.5 ? -1 : 1, vx: 0, vy: 0, thawT: 0, falling: true, lx: x, ly: y, wob: rand(0, TAU), stuck: false, squash: 0, restT: 0 };
+  }
+  function glassRowsBand() {
+    let rmin = -1, rmax = -1;
+    for (let j = RIMW; j < ROWS - RIMW; j++) { const b = j * COLS; for (let i = RIMW; i < COLS - RIMW; i++) if (cells[b + i] === GLASS) { if (rmin < 0) rmin = j; rmax = j; break; } }
+    return [rmin, rmax];
+  }
+  function trySpawn(size, delay) {
+    const [rmin, rmax] = glassRowsBand();
+    if (rmin < 0) return false;
+    const band = rmin + Math.max(3, Math.floor((rmax - rmin) * 0.35));
+    const r = 4 + 2.5 * size;
+    for (let tries = 0; tries < 80; tries++) {
+      const j = irand(rmin, band), i = irand(RIMW, COLS - RIMW - 1), k = j * COLS + i;
+      if (cells[k] !== GLASS) continue;
+      const x = (i + 0.5) * CELL, y = (j + 0.5) * CELL;
+      if (blocked(x, y, r)) continue;
+      if (Math.hypot(x - tip.x, y - tip.y) < 60) continue;
+      let near = false;
+      for (let q = 0; q < thread.length; q += 2) { const t = thread[q]; if (Math.hypot(cx(t) - x, cy(t) - y) < 60) { near = true; break; } }
+      if (near) continue;
+      let overlap = false;
+      for (const o of drops) if (Math.hypot(o.x - x, o.y - y) < o.r + r + 4) { overlap = true; break; }
+      if (overlap) continue;
+      drops.push(makeDrop(x, y, size, delay));
+      return true;
+    }
+    return false;
+  }
+  function thawAround(d) {
+    const rr = d.r + 4, x = d.x, y = d.y;
+    const c0 = Math.max(RIMW, Math.floor((x - rr) / CELL)), c1 = Math.min(COLS - RIMW - 1, Math.floor((x + rr) / CELL));
+    const r0 = Math.max(RIMW, Math.floor((y - rr) / CELL)), r1 = Math.min(ROWS - RIMW - 1, Math.floor((y + rr) / CELL));
+    let n = 0;
+    for (let j = r0; j <= r1; j++) for (let i = c0; i <= c1; i++) {
+      const k = j * COLS + i; if (cells[k] !== FROST) continue;
+      const px = (i + 0.5) * CELL, py = (j + 0.5) * CELL;
+      if ((px - x) * (px - x) + (py - y) * (py - y) > rr * rr) continue;
+      let nearBead = false; for (const b of beads) if (Math.abs(b.x - px) < b.r + 2 && Math.abs(b.y - py) < b.r + 2) { nearBead = true; break; }
+      if (nearBead) continue;
+      cells[k] = GLASS; thawAt[k] = G.clock; frostCount--; n++;
+    }
+    if (n) { maskDirty = true; edgeDirty = true; addBox(c0, r0, c1, r1); animUntil = Math.max(animUntil, G.clock + 0.5); if (Math.random() < 0.5) parts.push({ x: x + rand(-rr, rr), y: y + d.r * 0.6, vx: rand(-8, 8), vy: rand(10, 25), life: 0.5, max: 0.5, kind: 'wet', size: rand(1, 2) }); }
+  }
+
+  // ---------- particles / pops ----------
+  function burst(x, y, n, kind, spd, extra) {
+    for (let k = 0; k < n; k++) {
+      const a = rand(0, TAU), s = rand(0.3, 1) * (spd || 60);
+      parts.push(Object.assign({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.4, 0.8), max: 0.8, kind: kind || 'ice', size: rand(0.6, 1.6) }, extra || {}));
+    }
+  }
+  function pop(x, y, text, size, dur, color) { pops.push({ x, y, text, size: size || 15, t: 0, dur: dur || 1.1, color: color || '#ffffff' }); }
+
+  // ---------- thread / tip ----------
+  function nearestFrost(from) {
+    stampId++;
+    let h = 0, t = 0; queue[t++] = from; stamp[from] = stampId;
+    while (h < t) {
+      const i = queue[h++]; if (cells[i] >= FROST) return i;
+      const x = i % COLS, nb = [x > 0 ? i - 1 : -1, x < COLS - 1 ? i + 1 : -1, i - COLS, i + COLS];
+      for (const n of nb) if (n >= 0 && n < N && stamp[n] !== stampId) { stamp[n] = stampId; queue[t++] = n; }
+    }
+    return (ROWS - 2) * COLS + (COLS >> 1);
+  }
+  function startThread(i, anchor) {
+    tip.anchor = anchor;
+    cells[i] = THREAD; tIdx[i] = 0; thread = [i];
+    threadPts = [{ x: tip.x, y: tip.y }];
+    tip.tickAcc = 0;
+  }
+  function enterCell(i) {
+    const c = cells[i];
+    if (!thread.length) {
+      if (c === GLASS) startThread(i, cells[tip.cell] >= FROST ? tip.cell : nearestFrost(i));
+    } else {
+      if (c >= FROST) { tip.cell = i; closeThread(false); return true; }
+      if (c === THREAD) { if (thread.length - 1 - tIdx[i] > 8) { tip.cell = i; closeThread(true); return true; } }
+      else if (c === GLASS) { cells[i] = THREAD; tIdx[i] = thread.length; thread.push(i); }
+    }
+    tip.cell = i;
+    return true;
+  }
+  function moveTip(dt) {
+    const dx = tip.tx - tip.x, dy = tip.ty - tip.y, d = Math.hypot(dx, dy), maxd = TIP_SPEED * dt;
+    let nx, ny;
+    if (d <= maxd) { nx = tip.tx; ny = tip.ty; } else { nx = tip.x + dx / d * maxd; ny = tip.y + dy / d * maxd; }
+    nx = clamp(nx, 2, BW - 2); ny = clamp(ny, 2, BH - 2);
+    const x0 = tip.x, y0 = tip.y;
+    tip.vx = (nx - x0) / Math.max(dt, 1e-4); tip.vy = (ny - y0) / Math.max(dt, 1e-4);
+    // 4-connected cell traversal (DDA), so the thread always seals the flood fill
+    let ci = Math.floor(x0 / CELL), cj = Math.floor(y0 / CELL);
+    const ei = Math.floor(nx / CELL), ej = Math.floor(ny / CELL);
+    const ddx = nx - x0, ddy = ny - y0, sx = Math.sign(ddx), sy = Math.sign(ddy);
+    let tMaxX = ddx !== 0 ? ((sx > 0 ? (ci + 1) * CELL : ci * CELL) - x0) / ddx : Infinity;
+    let tMaxY = ddy !== 0 ? ((sy > 0 ? (cj + 1) * CELL : cj * CELL) - y0) / ddy : Infinity;
+    const tdx = ddx !== 0 ? CELL / Math.abs(ddx) : Infinity, tdy = ddy !== 0 ? CELL / Math.abs(ddy) : Infinity;
+    let guard = 0;
+    const meltsBefore = G.melts;
+    while ((ci !== ei || cj !== ej) && guard++ < 64) {
+      if (tMaxX < tMaxY) { ci += sx; tMaxX += tdx; } else { cj += sy; tMaxY += tdy; }
+      ci = clamp(ci, 0, COLS - 1); cj = clamp(cj, 0, ROWS - 1);
+      const k = cj * COLS + ci;
+      if (k === tip.cell) continue;
+      // keep tip position in step so a thread started mid-frame records the right point
+      tip.x = clamp((ci + 0.5) * CELL, 2, BW - 2); tip.y = clamp((cj + 0.5) * CELL, 2, BH - 2);
+      enterCell(k);
+      if (G.melts !== meltsBefore || G.phase !== 'run') return;
+    }
+    tip.x = nx; tip.y = ny;
+    if (thread.length) {
+      const lp = threadPts[threadPts.length - 1], dd = Math.hypot(tip.x - lp.x, tip.y - lp.y);
+      if (dd > 1.6) {
+        threadPts.push({ x: tip.x, y: tip.y, b: G.clock });
+        tip.tickAcc += dd;
+        if (tip.tickAcc > 12) { tip.tickAcc = 0; sfx.tick(thread.length * CELL); }
+        if (Math.random() < 0.25) parts.push({ x: tip.x + rand(-3, 3), y: tip.y + rand(-3, 3), vx: rand(-6, 6), vy: rand(-6, 6), life: 0.35, max: 0.35, kind: 'glint', size: rand(0.6, 1.2) });
+      }
+    }
+  }
+
+  function closeThread(lasso) {
+    const n = G.morning, T = G.clock;
+    const frozen = [];
+    for (const i of thread) { cells[i] = FROST; frozen.push(i); }
+    const threadCount = frozen.length;
+    // flood fill glass pockets
+    comp.fill(-1);
+    let best = -1, bestSize = 0, nc = 0;
+    for (let s = 0; s < N; s++) {
+      if (cells[s] !== GLASS || comp[s] >= 0) continue;
+      let h = 0, t = 0; queue[t++] = s; comp[s] = nc;
+      while (h < t) {
+        const i = queue[h++], x = i % COLS;
+        if (x > 0 && cells[i - 1] === GLASS && comp[i - 1] < 0) { comp[i - 1] = nc; queue[t++] = i - 1; }
+        if (x < COLS - 1 && cells[i + 1] === GLASS && comp[i + 1] < 0) { comp[i + 1] = nc; queue[t++] = i + 1; }
+        if (i >= COLS && cells[i - COLS] === GLASS && comp[i - COLS] < 0) { comp[i - COLS] = nc; queue[t++] = i - COLS; }
+        if (i + COLS < N && cells[i + COLS] === GLASS && comp[i + COLS] < 0) { comp[i + COLS] = nc; queue[t++] = i + COLS; }
+      }
+      if (t > bestSize) { bestSize = t; best = nc; }
+      nc++;
+    }
+    for (let i = 0; i < N; i++) if (cells[i] === GLASS && comp[i] !== best) { cells[i] = FROST; frozen.push(i); }
+    // reveal: frost grows outward from the closing thread
+    stampId++;
+    for (const i of frozen) { stamp[i] = stampId; distA[i] = -1; thawAt[i] = -99; }
+    let h = 0, t = 0;
+    for (let k = 0; k < threadCount; k++) { const i = frozen[k]; distA[i] = 0; queue[t++] = i; }
+    let maxD = 0;
+    while (h < t) {
+      const i = queue[h++], x = i % COLS, dd = distA[i] + 1;
+      const nb = [x > 0 ? i - 1 : -1, x < COLS - 1 ? i + 1 : -1, i - COLS, i + COLS];
+      for (const q of nb) if (q >= 0 && q < N && stamp[q] === stampId && distA[q] < 0) { distA[q] = dd; if (dd > maxD) maxD = dd; queue[t++] = q; }
+    }
+    const kStep = Math.min(0.014, 0.62 / Math.max(1, maxD));
+    for (const i of frozen) revealAt[i] = T + (distA[i] >= 0 ? distA[i] * kStep : 0.15 + Math.random() * 0.2);
+    frostCount += frozen.length;
+    let b0 = COLS, b1 = ROWS, b2 = 0, b3 = 0;
+    for (const i of frozen) { const x = i % COLS, y = (i / COLS) | 0; if (x < b0) b0 = x; if (x > b2) b2 = x; if (y < b1) b1 = y; if (y > b3) b3 = y; }
+    addBox(b0, b1, b2, b3);
+    animUntil = Math.max(animUntil, T + maxD * kStep + 0.45); maskDirty = true; edgeDirty = true; lastEdge = -1;
+
+    // drops caught in frozen space become beads
+    const caught = [];
+    drops = drops.filter((d) => { const c = cells[cellAt(d.x, d.y)]; if (c >= FROST && d.st >= 0) { caught.push(d); return false; } return true; });
+    // score
+    let pts = frozen.length * n, cx0 = 0, cy0 = 0;
+    for (const i of frozen) { cx0 += cx(i); cy0 += cy(i); }
+    cx0 /= Math.max(1, frozen.length); cy0 /= Math.max(1, frozen.length);
+    const big = frozen.length >= playable * 0.1;
+    if (big) { pts += 300 * n; G.flash = 0.2; }
+    let beadPts = 0;
+    const mult = Math.min(4, caught.length);
+    caught.forEach((d, k) => {
+      const bp = 60 * d.size * n * Math.max(1, mult); beadPts += bp;
+      beads.push({ x: d.x, y: d.y, r: Math.max(4.5, d.r * 0.72), size: d.size, born: T + k * 0.09, sp: rand(0, TAU) });
+      setTimeout(() => sfx.bead(k), 0);
+      pop(d.x, d.y - d.r - 4, '+' + bp, 14 + d.size * 1.5, 1.3, '#ffffff');
+      burst(d.x, d.y, 10, 'ice', 50);
+    });
+    G.beads += caught.length;
+    G.score += pts + beadPts;
+    pop(clamp(cx0, 30, BW - 30), clamp(cy0, 30, BH - 30), '+' + pts, frozen.length > 600 ? 20 : 15, 1.1);
+    if (big) pop(clamp(cx0, 60, BW - 60), clamp(cy0 + 22, 40, BH - 20), 'big freeze', 15, 1.4, '#f7fbff');
+    if (mult >= 2) pop(clamp(caught[0].x, 60, BW - 60), clamp(caught[0].y - 34, 30, BH), 'lasso ×' + mult, 17, 1.5, '#dff4ff');
+    // glitter along the closed thread
+    for (let k = 0; k < threadPts.length; k += 2) { const p = threadPts[k]; parts.push({ x: p.x, y: p.y, vx: rand(-14, 14), vy: rand(-18, 6), life: rand(0.4, 0.9), max: 0.9, kind: 'ice', size: rand(0.6, 1.5) }); }
+    thread = []; threadPts = [];
+    tip.pop = 1;
+    sfx.freeze(frozen.length);
+    kit.buzz(big ? 'medium' : 'light');
+    if (demo) { ai.wps = []; ai.wait = 0.08; ai.retreat = false; }
+    // morning cleared?
+    const cover = frostCount / playable;
+    if (cover * 100 >= P.target) morningClear(cover);
+  }
+
+  function melt(x, y) {
+    for (const i of thread) cells[i] = GLASS;
+    for (let k = 0; k < threadPts.length; k += 2) { const p = threadPts[k]; parts.push({ x: p.x, y: p.y, vx: rand(-3, 3), vy: 50, life: 0.4, max: 0.4, kind: 'meltbead', size: rand(1, 1.8) }); }
+    parts.push({ x, y, vx: 0, vy: 0, life: 0.45, max: 0.45, kind: 'warm', size: 26 });
+    burst(x, y, 12, 'spray', 70);
+    thread = []; threadPts = [];
+    G.chills--; G.melts++;
+    G.shake = 7;
+    sfx.melt(); buzzDouble();
+    hudLoseChill(G.chills);
+    let a = tip.anchor;
+    if (a < 0 || a >= N || cells[a] < FROST) a = nearestFrost(a >= 0 && a < N ? a : cellAt(tip.x, tip.y));
+    tip.x = tip.tx = cx(a); tip.y = tip.ty = cy(a); tip.cell = a; tip.safe = 1.2;
+    if (ptr.id !== null) { ptr.sx = ptr.cx; ptr.sy = ptr.cy; ptr.tx0 = tip.x; ptr.ty0 = tip.y; }
+    if (demo) { ai.wps = []; ai.wait = 0.4; ai.retreat = false; }
+    if (G.chills <= 0) gameOver();
+  }
+
+  // ---------- flow ----------
+  function startMorning(n) {
+    G.morning = n; P = params(n);
+    G.mt = 0; G.spawnAcc = 0; G.warned = 0; G.phase = 'run'; G.phaseT = 0;
+    resetBoard(false);
+    thread = []; threadPts = []; drops = []; beads = []; streaks = [];
+    tip.x = tip.tx = BW / 2; tip.y = tip.ty = BH - 6; tip.cell = cellAt(tip.x, tip.y); tip.anchor = tip.cell; tip.safe = 0;
+    const sizes = [];
+    for (let k = 0; k < P.start; k++) sizes.push(1);
+    for (let k = 0; k < P.extras.length && k < sizes.length; k++) sizes[k] = P.extras[k];
+    sizes.forEach((s, k) => trySpawn(s, 0.35 + k * 0.28));
+    G.banner = 1.8; buildBanner();
+    if (ptr.id !== null) { ptr.sx = ptr.cx; ptr.sy = ptr.cy; ptr.tx0 = tip.x; ptr.ty0 = tip.y; }
+  }
+  function startRun() {
+    G.mode = 'play'; G.score = 0; G.chills = 3; G.beads = 0; G.melts = 0; G.newBest = false; G.overT = 0; G.frostAlpha = 1; G.warm = 0;
+    parts = []; pops = []; drips = [];
+    hud.chillMelt = [0, 0, 0];
+    startMorning(1);
+    kit.buzz('light'); sfx.tap();
+  }
+  function morningClear(cover) {
+    const n = G.morning;
+    const over = Math.max(0, Math.floor(cover * 100 - P.target));
+    const bonus = 1000 * n + over * 25 * n;
+    G.score += bonus;
+    G.chills = Math.min(3, G.chills + 1); hud.chillMelt[G.chills - 1] = 0;
+    G.phase = 'clear'; G.phaseT = 0; G.flash = 0.25;
+    thread = []; threadPts = [];
+    pop(BW / 2, BH * 0.42, 'morning ' + n + ' frozen', 22, 1.6, '#ffffff');
+    pop(BW / 2, BH * 0.42 + 28, '+' + bonus, 18, 1.6, '#f7fbff');
+    for (const d of drops) if (d.st >= 0) burst(d.x, d.y, 6, 'spray', 40);
+    sfx.clear(); buzzLong();
+    if (demo) { ai.wps = []; ai.wait = 1.8; }
+  }
+  function gameOver() {
+    G.mode = 'over'; G.overT = 0; G.shake = 10;
+    G.newBest = kit.saveBest(G.score); G.best = kit.best();
+    sfx.over();
+    setTimeout(() => kit.buzz('heavy'), 220);
+  }
+  function pauseGame() { if (G.mode !== 'play') return; G.mode = 'paused'; G.pauseT = 0; ptr.id = null; tip.tx = tip.x; tip.ty = tip.y; }
+  function resume() { G.mode = 'play'; }
+  kit.onPause(() => { pauseGame(); try { if (AC) AC.suspend(); } catch (e) {} });
+  kit.onResume(() => { try { if (AC) AC.resume(); } catch (e) {} });
+
+  // ---------- input (relative drag like a trackpad; a quick tap sends the tip toward the tap) ----------
+  const ptr = { id: null, sx: 0, sy: 0, cx: 0, cy: 0, tx0: 0, ty0: 0, t0: 0, moved: 0, fresh: false };
+  function pauseRect() { const back = !!document.getElementById('gk-back'); return { x: back ? 58 : 8, y: safeTop + HUD * S / 2 - 22, w: 44, h: 44 }; }
+  function beginDrag(e, fresh) {
+    ptr.id = e.pointerId; ptr.sx = ptr.cx = e.clientX; ptr.sy = ptr.cy = e.clientY;
+    ptr.tx0 = tip.x; ptr.ty0 = tip.y; ptr.t0 = performance.now(); ptr.moved = 0; ptr.fresh = !!fresh;
+    if (!demo) { tip.tx = tip.x; tip.ty = tip.y; }
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  }
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); audioUnlock();
+    if (G.mode === 'title') { startRun(); beginDrag(e, true); return; }
+    if (G.mode === 'over') { if (G.overT > 0.6) { startRun(); beginDrag(e, true); } return; }
+    if (G.mode === 'paused') { if (G.pauseT > 0.25) { resume(); beginDrag(e, true); sfx.tap(); } return; }
+    const r = pauseRect();
+    if (e.clientX >= r.x && e.clientX <= r.x + r.w && e.clientY >= r.y && e.clientY <= r.y + r.h) { pauseGame(); sfx.tap(); return; }
+    if (ptr.id !== null && ptr.id !== e.pointerId) return;
+    beginDrag(e, false);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== ptr.id) return;
+    ptr.cx = e.clientX; ptr.cy = e.clientY;
+    ptr.moved = Math.max(ptr.moved, Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy));
+    if (G.mode !== 'play' || demo || G.phase !== 'run') return;
+    tip.tx = clamp(ptr.tx0 + (e.clientX - ptr.sx) / S * 1.2, 2, BW - 2);
+    tip.ty = clamp(ptr.ty0 + (e.clientY - ptr.sy) / S * 1.2, 2, BH - 2);
+  });
+  function endPtr(e) {
+    if (e.pointerId !== ptr.id) return;
+    ptr.id = null;
+    if (G.mode !== 'play' || demo || G.phase !== 'run') return;
+    const dur = performance.now() - ptr.t0;
+    if (!ptr.fresh && ptr.moved < 10 && dur < 450) {
+      tip.tx = clamp((e.clientX - ox) / S, 2, BW - 2); tip.ty = clamp((e.clientY - oy) / S, 2, BH - 2);
+    } else { tip.tx = tip.x; tip.ty = tip.y; }
+  }
+  window.addEventListener('pointerup', endPtr);
+  window.addEventListener('pointercancel', endPtr);
+
+  // ---------- demo autopilot ----------
+  const ai = { wps: [], i: 0, wait: 0.4, retreat: false };
+  function frostReach(from) {
+    stampId++; const sid = stampId;
+    let h = 0, t = 0; queue[t++] = from; stamp[from] = sid; distA[from] = 0; parA[from] = -1;
+    while (h < t) {
+      const i = queue[h++], x = i % COLS;
+      const nb = [x > 0 ? i - 1 : -1, x < COLS - 1 ? i + 1 : -1, i - COLS, i + COLS];
+      for (const q of nb) if (q >= 0 && q < N && stamp[q] !== sid && cells[q] >= FROST) { stamp[q] = sid; distA[q] = distA[i] + 1; parA[q] = i; queue[t++] = q; }
+    }
+    return { sid, count: t };
+  }
+  function losFrost(x0, y0, x1, y1) {
+    const d = Math.hypot(x1 - x0, y1 - y0), n = Math.ceil(d / 2);
+    for (let k = 1; k <= n; k++) { const x = x0 + (x1 - x0) * k / n, y = y0 + (y1 - y0) * k / n; if (cells[cellAt(x, y)] < FROST) return false; }
+    return true;
+  }
+  function predictDrops(horizon) {
+    const out = [];
+    const saved = drops.map((d) => ({ x: d.x, y: d.y, dir: d.dir, vx: d.vx, vy: d.vy, falling: d.falling, stuck: d.stuck }));
+    drops.forEach((d, idx) => {
+      const pts = []; let st = d.st;
+      for (let k = 0; k <= horizon * 10; k++) {
+        pts.push(d.x, d.y);
+        const t = G.clock + k * 0.1;
+        if (st >= 0.8) moveDrop(d, 0.1, t); st += 0.1;
+      }
+      out.push({ r: d.r, size: d.size, pts });
+      Object.assign(d, saved[idx]);
+    });
+    return out;
+  }
+  function aiWalk(pts, t0) {
+    stampId++; const sid = stampId;
+    let t = t0, on = false, leaveT = 0, count = 0; const tp = [];
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k], len = Math.hypot(b.x - a.x, b.y - a.y), steps = Math.max(1, Math.ceil(len / 2));
+      for (let s = 1; s <= steps; s++) {
+        const x = a.x + (b.x - a.x) * s / steps, y = a.y + (b.y - a.y) * s / steps;
+        t += len / steps / TIP_SPEED;
+        if (x < 2 || y < 2 || x > BW - 2 || y > BH - 2) return null;
+        const i = cellAt(x, y), c = cells[i];
+        if (!on) {
+          if (c === GLASS) { on = true; leaveT = t; tp.push({ x, y, t }); stamp[i] = sid; count++; }
+          else if (c === THREAD) return null;
+        } else {
+          if (c >= FROST) { tp.push({ x, y, t }); return { closeT: t, leaveT, tp, count, end: { x, y } }; }
+          if (c === GLASS && stamp[i] !== sid) { stamp[i] = sid; count++; }
+          const l = tp[tp.length - 1]; if (Math.hypot(l.x - x, l.y - y) >= 4) tp.push({ x, y, t });
+        }
+      }
+    }
+    return null;
+  }
+  function pointInPoly(x, y, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i], b = poly[j];
+      if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+    }
+    return inside;
+  }
+  function aiSafe(w, trajs) {
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const p of w.tp) { if (p.x < x0) x0 = p.x; if (p.y < y0) y0 = p.y; if (p.x > x1) x1 = p.x; if (p.y > y1) y1 = p.y; }
+    for (const tr of trajs) {
+      const lim = tr.r + 10, lim2 = lim * lim;
+      for (let k = 0; k * 2 < tr.pts.length; k++) {
+        const tau = k * 0.1;
+        if (tau < w.leaveT - 0.1) continue;
+        if (tau > w.closeT + 0.3) break;
+        const px = tr.pts[k * 2], py = tr.pts[k * 2 + 1];
+        if (px < x0 - lim || px > x1 + lim || py < y0 - lim || py > y1 + lim) continue;
+        for (const q of w.tp) { if (q.t > tau + 0.08) break; const dx = q.x - px, dy = q.y - py; if (dx * dx + dy * dy < lim2) return false; }
+      }
+    }
+    return true;
+  }
+  function aiPlan() {
+    const tc = cellAt(tip.x, tip.y);
+    if (cells[tc] < FROST) return null;
+    const { sid, count } = frostReach(tc);
+    // edge cells: reachable frost with a glass neighbour
+    const edges = [];
+    for (let q = 0; q < count; q++) {
+      const i = queue[q], x = i % COLS;
+      if ((x > 0 && cells[i - 1] === GLASS) || (x < COLS - 1 && cells[i + 1] === GLASS) || (i >= COLS && cells[i - COLS] === GLASS) || (i + COLS < N && cells[i + COLS] === GLASS)) edges.push(i);
+    }
+    if (!edges.length) return null;
+    const trajs = predictDrops(3.6);
+    const sample = [];
+    for (let k = 0; k < 44; k++) sample.push(edges[irand(0, edges.length - 1)]);
+    for (const d of drops) {
+      const near = edges.filter((e) => Math.abs(cx(e) - d.x) < 90 && Math.abs(cy(e) - d.y) < 90);
+      for (let k = 0; k < 8 && near.length; k++) sample.push(near[irand(0, near.length - 1)]);
+    }
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    const depths = [28, 52, 84, 120], widths = [36, 64, 100, 150];
+    let best = null, bestRate = 0;
+    for (const e of sample) {
+      if (stamp[e] !== sid) continue;
+      const ex = cx(e), ey = cy(e), x = e % COLS;
+      const travel = Math.hypot(ex - tip.x, ey - tip.y) * 1.15 / TIP_SPEED;
+      for (const [dx, dy] of dirs) {
+        const nb = (dx === 1 && x < COLS - 1) ? e + 1 : (dx === -1 && x > 0) ? e - 1 : dy === 1 ? e + COLS : dy === -1 ? e - COLS : -1;
+        if (nb < 0 || nb >= N || cells[nb] !== GLASS) continue;
+        const px = -dy, py = dx;
+        for (const s of [1, -1]) for (const D of depths) for (const Wd of widths) {
+          const B = { x: clamp(ex + dx * D, 6, BW - 6), y: clamp(ey + dy * D, 6, BH - 6) };
+          const C = { x: clamp(B.x + px * s * Wd, 6, BW - 6), y: clamp(B.y + py * s * Wd, 6, BH - 6) };
+          const E = { x: clamp(C.x - dx * (D + 400), 2.5, BW - 2.5), y: clamp(C.y - dy * (D + 400), 2.5, BH - 2.5) };
+          const w = aiWalk([{ x: ex, y: ey }, B, C, E], travel);
+          if (!w || w.count < 4) continue;
+          let area = 0; const tp = w.tp;
+          for (let k = 0, j = tp.length - 1; k < tp.length; j = k++) area += (tp[j].x + tp[k].x) * (tp[j].y - tp[k].y);
+          area = Math.abs(area) / 2;
+          let val = area / 16 + w.count, nb2 = 0, bv = 0;
+          if (val * G.morning > 0 && w.tp.length > 2) {
+            for (const tr of trajs) {
+              const k = Math.min(tr.pts.length / 2 - 1, Math.round(w.closeT * 10));
+              if (pointInPoly(tr.pts[k * 2], tr.pts[k * 2 + 1], tp)) { nb2++; bv += 60 * tr.size; }
+            }
+          }
+          val += bv * Math.max(1, Math.min(4, nb2));
+          const rate = val / (w.closeT + 0.35) * rand(0.9, 1.1);
+          if (rate <= bestRate) continue;
+          if (!aiSafe(w, trajs)) continue;
+          bestRate = rate; best = { e, pts: [B, C, w.end] };
+        }
+      }
+    }
+    if (!best) return null;
+    // path over frost from tip to the edge cell, simplified by line of sight
+    const cellsPath = [];
+    for (let i = best.e; i >= 0 && cellsPath.length < 2000; i = parA[i]) { cellsPath.push(i); if (i === tc) break; }
+    cellsPath.reverse();
+    const wps = [];
+    let cur = { x: tip.x, y: tip.y };
+    let k = 0;
+    while (k < cellsPath.length - 1) {
+      let far = k + 1;
+      for (let m = cellsPath.length - 1; m > k + 1; m--) if (losFrost(cur.x, cur.y, cx(cellsPath[m]), cy(cellsPath[m]))) { far = m; break; }
+      cur = { x: cx(cellsPath[far]), y: cy(cellsPath[far]) }; wps.push(cur); k = far;
+    }
+    return wps.concat(best.pts);
+  }
+  function aiRetreat() {
+    stampId++; const sid = stampId; const from = cellAt(tip.x, tip.y);
+    let h = 0, t = 0; queue[t++] = from; stamp[from] = sid;
+    while (h < t) {
+      const i = queue[h++];
+      if (cells[i] >= FROST || (cells[i] === THREAD && tIdx[i] < thread.length - 11)) return { x: cx(i), y: cy(i) };
+      const x = i % COLS, nb = [x > 0 ? i - 1 : -1, x < COLS - 1 ? i + 1 : -1, i - COLS, i + COLS];
+      for (const q of nb) if (q >= 0 && q < N && stamp[q] !== sid) { stamp[q] = sid; queue[t++] = q; }
+    }
+    return { x: tip.x, y: tip.y };
+  }
+  function aiDanger() {
+    if (tip.safe > 0) return false;
+    for (const d of drops) {
+      if (d.st < 0.5) continue;
+      const fx = d.x + d.vx * 0.3, fy = d.y + d.vy * 0.3, lim = d.r + 7;
+      for (let k = threadPts.length - 1; k >= 0; k -= 2) {
+        const p = threadPts[k];
+        if (Math.hypot(p.x - d.x, p.y - d.y) < lim || Math.hypot(p.x - fx, p.y - fy) < lim) return true;
+      }
+    }
+    return false;
+  }
+  function aiUpdate(dt) {
+    if (!demo || G.mode !== 'play' || G.phase !== 'run') return;
+    if (thread.length && !ai.retreat && aiDanger()) { ai.wps = [aiRetreat()]; ai.i = 0; ai.retreat = true; }
+    if (ai.i >= ai.wps.length) {
+      if (thread.length) { ai.wps = [aiRetreat()]; ai.i = 0; ai.retreat = true; }
+      else {
+        ai.wait -= dt; tip.tx = tip.x; tip.ty = tip.y;
+        if (ai.wait > 0) return;
+        const plan = aiPlan();
+        if (plan && plan.length) { ai.wps = plan; ai.i = 0; ai.retreat = false; }
+        else { ai.wait = 0.2; return; }
+      }
+    }
+    const w = ai.wps[ai.i];
+    tip.tx = w.x; tip.ty = w.y;
+    if (Math.hypot(tip.x - w.x, tip.y - w.y) < 1.5) ai.i++;
+  }
+
+  // ---------- update ----------
+  function update(dt) {
+    frameNo++;
+    // ambient always
+    for (const b of bokeh) { b.x += b.vx * dt; if (b.x < -80) b.x = W + 60; if (b.x > W + 80) b.x = -60; }
+    G.shake = Math.max(0, G.shake - 30 * dt);
+    G.flash = Math.max(0, G.flash - dt);
+    updateHud(dt);
+    if (G.mode === 'title') { G.titleT += dt; G.clock += dt; updateTitleDrops(dt); return; }
+    if (G.mode === 'paused') { G.pauseT += dt; return; }
+    if (G.mode === 'over') { G.overT += dt; G.clock += dt; updateParts(dt); return; }
+    G.clock += dt;
+    tip.rot += dt * 0.6; tip.pop = Math.max(0, tip.pop - dt * 3);
+    G.banner = Math.max(0, G.banner - dt);
+    if (G.phase === 'clear') { updateClear(dt); updateParts(dt); return; }
+    G.mt += dt;
+    G.warm = Math.max(0, G.warm - dt);
+    if (G.mt > 40 && G.warned === 0) { G.warned = 1; pop(BW / 2, BH * 0.5, 'the room warms', 16, 1.8, '#ffe3c6'); }
+    if (G.mt > 75 && G.warned === 1) { G.warned = 2; pop(BW / 2, BH * 0.5, 'warmer still', 16, 1.8, '#ffe3c6'); }
+    aiUpdate(dt);
+    if (tip.safe > 0) tip.safe = Math.max(0, tip.safe - dt);
+    moveTip(dt);
+    if (G.mode !== 'play' || G.phase !== 'run') { updateParts(dt); return; }
+    // thaw left the tip on glass: a thread starts right there
+    const tcell = cellAt(tip.x, tip.y);
+    if (!thread.length && cells[tcell] === GLASS) { tip.cell = tcell; startThread(tcell, nearestFrost(tcell)); }
+    // spawning
+    const warmMul = G.mt > 75 ? 0.65 : G.mt > 40 ? 0.8 : 1;
+    G.spawnAcc += dt;
+    if (G.spawnAcc >= P.spawn * warmMul) {
+      G.spawnAcc = 0;
+      // drops that have settled in a low pocket count as half, so pooled water never stops the rain
+      let load = 0; for (const d of drops) load += d.restT > 4 ? 0.5 : 1;
+      if (load < P.max && drops.length < P.max * 2) { if (trySpawn(G.mt > 75 ? 2 : 1, 0)) sfx.spawn(); }
+    }
+    // drops
+    for (const d of drops) {
+      const was = d.st; d.st += dt;
+      if (d.st < 0.8) { if (was < 0 && d.st >= 0) sfx.spawn(); continue; }
+      moveDrop(d, dt, G.clock);
+      d.restT = d.falling ? 0 : d.restT + dt;
+      const md = Math.hypot(d.x - d.lx, d.y - d.ly);
+      if (md > 4) { streaks.push({ x1: d.lx, y1: d.ly, x2: d.x, y2: d.y, w: d.r * 1.3, t: G.clock }); d.lx = d.x; d.ly = d.y; }
+      if (d.size >= 3) { d.thawT += dt; const iv = d.size >= 4 ? 0.15 : 0.3; if (d.thawT >= iv) { d.thawT = 0; thawAround(d); } }
+      d.squash = Math.max(0, d.squash - dt * 4);
+    }
+    // merging
+    for (let a = 0; a < drops.length; a++) {
+      const A = drops[a]; if (A.st < 0.8) continue;
+      for (let b = a + 1; b < drops.length; b++) {
+        const B = drops[b]; if (B.st < 0.8) continue;
+        if (Math.hypot(A.x - B.x, A.y - B.y) < A.r + B.r) {
+          const sum = A.size + B.size;
+          A.x = (A.x * A.size + B.x * B.size) / sum; A.y = (A.y * A.size + B.y * B.size) / sum;
+          A.size = Math.min(5, sum); A.r = 4 + 2.5 * A.size; A.squash = 1; A.lx = A.x; A.ly = A.y;
+          burst(A.x, A.y, 8, 'spray', 60);
+          sfx.merge();
+          drops.splice(b, 1); b--;
+          pushOut(A);
+        }
+      }
+    }
+    // melts
+    if (thread.length && tip.safe <= 0) {
+      for (const d of drops) {
+        if (d.st < 0.8) continue;
+        const hit = touchesThread(d.x, d.y, d.r + 1.5);
+        if (hit || Math.hypot(d.x - tip.x, d.y - tip.y) < d.r + 6) {
+          const mx = hit ? cx(hit - 1) : tip.x, my = hit ? cy(hit - 1) : tip.y;
+          melt(mx, my); break;
+        }
+      }
+    }
+    // streak fade
+    if (streaks.length && G.clock - streaks[0].t > 2) streaks = streaks.filter((s) => G.clock - s.t < 2);
+    G.cover = frostCount / playable;
+    updateParts(dt);
+  }
+  function updateClear(dt) {
+    const prev = G.phaseT; G.phaseT += dt;
+    const t = G.phaseT;
+    if (t > 0.45) { G.frostAlpha = 1 - smooth((t - 0.45) / 1.0); G.warm = smooth((t - 0.45) / 0.5) * (1 - smooth((t - 1.2) / 0.6)); }
+    if (prev < 1.45 && t >= 1.45) {
+      startMorning(G.morning + 1);
+      G.frostAlpha = 1; G.phase = 'clear'; G.phaseT = 1.45;
+    }
+    if (t >= 1.6) { G.phase = 'run'; G.frostAlpha = 1; }
+  }
+  function updateParts(dt) {
+    for (const p of parts) {
+      p.life -= dt;
+      if (p.kind === 'spray') { p.vy += 220 * dt; p.vx *= 0.96; }
+      else if (p.kind === 'ice') { p.vy += 20 * dt; p.vx *= 0.94; p.vy *= 0.96; }
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+    if (parts.length) parts = parts.filter((p) => p.life > 0);
+    for (const q of pops) q.t += dt;
+    if (pops.length) pops = pops.filter((q) => q.t < q.dur);
+  }
+
+  // ---------- HUD (finger-written in the fog) ----------
+  const hud = { score: { cur: '0', old: null, oldT: 0 }, morn: { cur: '1', old: null, oldT: 0 }, chillMelt: [0, 0, 0], dripT: 3 };
+  function setHudText(o, s) { if (o.cur !== s) { o.old = o.cur; o.oldT = 0.3; o.cur = s; } }
+  function hudLoseChill(idx) {
+    if (idx < 0 || idx > 2) return;
+    hud.chillMelt[idx] = 0.001;
+    const x = ox + BW * S - 22 - (2 - idx) * 24;
+    drips.push({ x, y: safeTop + HUD * S / 2 + 6, v: 34, len: 0, life: 2.4, w: 2.4 });
+  }
+  function updateHud(dt) {
+    setHudText(hud.score, G.score.toLocaleString('en-US'));
+    setHudText(hud.morn, String(G.morning));
+    for (const o of [hud.score, hud.morn]) if (o.old) { o.oldT -= dt; if (o.oldT <= 0) o.old = null; }
+    for (let k = 0; k < 3; k++) if (hud.chillMelt[k] > 0) hud.chillMelt[k] = Math.min(1, hud.chillMelt[k] + dt * 2.5);
+    hud.dripT -= dt;
+    if (hud.dripT <= 0 && (G.mode === 'play' || G.mode === 'title')) {
+      hud.dripT = rand(4, 9);
+      drips.push({ x: W / 2 + rand(-30, 30), y: safeTop + HUD * S / 2 + 10, v: rand(14, 26), len: 0, life: 3, w: rand(1.4, 2.2) });
+    }
+    for (const d of drips) { d.y += d.v * dt; d.len = Math.min(18, d.len + d.v * dt); d.life -= dt; }
+    if (drips.length) drips = drips.filter((d) => d.life > 0 && d.y < bandPx + 4);
+  }
+  function wipe(g, text, x, y, size, align, alpha) {
+    g.font = font(size); g.textAlign = align || 'center'; g.textBaseline = 'middle';
+    const a = alpha === undefined ? 1 : alpha;
+    const off = Math.max(0.8, size * 0.025);
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = `rgba(30,42,56,${0.25 * a})`;
+    g.fillText(text, x + off * 0.6, y + off);
+    g.globalCompositeOperation = 'destination-out';
+    g.shadowColor = 'rgba(0,0,0,1)'; g.shadowBlur = 2 * RD;
+    g.globalAlpha = a; g.fillStyle = '#000'; g.fillText(text, x, y);
+    g.shadowBlur = 0; g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+    // the wiped glass reads darker and wetter than the fog around it
+    g.fillStyle = `rgba(36,52,70,${(size > 30 ? 0.16 : size > 20 ? 0.26 : 0.36) * a})`; g.fillText(text, x, y);
+  }
+  function drawStar(g, x, y, r, rot, col, lw, core) {
+    g.save(); g.translate(x, y); g.rotate(rot); g.strokeStyle = col; g.lineWidth = lw; g.lineCap = 'round';
+    g.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const a = k * Math.PI / 3, ca = Math.cos(a), sa = Math.sin(a);
+      g.moveTo(0, 0); g.lineTo(ca * r, sa * r);
+      const bx = ca * r * 0.55, by = sa * r * 0.55, bl = r * 0.32;
+      g.moveTo(bx, by); g.lineTo(bx + Math.cos(a + 0.9) * bl, by + Math.sin(a + 0.9) * bl);
+      g.moveTo(bx, by); g.lineTo(bx + Math.cos(a - 0.9) * bl, by + Math.sin(a - 0.9) * bl);
+    }
+    g.stroke();
+    if (core) { g.fillStyle = core; g.beginPath(); g.arc(0, 0, r * 0.22, 0, TAU); g.fill(); }
+    g.restore();
+  }
+  function drawHud() {
+    const hh = Math.ceil(bandPx + 14);
+    if (hudC.width !== Math.ceil(W * RD) || hudC.height !== Math.ceil(hh * RD)) { hudC.width = Math.ceil(W * RD); hudC.height = Math.ceil(hh * RD); }
+    const g = hudC.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'copy';
+    g.drawImage(fogC, 0, 0, hudC.width, hudC.height, 0, 0, hudC.width, hudC.height);
+    g.setTransform(RD, 0, 0, RD, 0, 0);
+    // soft lower edge of the fog band
+    g.globalCompositeOperation = 'destination-out';
+    const fe = g.createLinearGradient(0, bandPx - 12, 0, hh);
+    fe.addColorStop(0, 'rgba(0,0,0,0)'); fe.addColorStop(1, 'rgba(0,0,0,1)');
+    g.fillStyle = fe; g.fillRect(0, bandPx - 12, W, hh - bandPx + 12);
+    g.globalCompositeOperation = 'source-over';
+    const my = safeTop + HUD * S / 2;
+    if (G.mode !== 'title') {
+      // pause: two fog-wiped bars
+      const pr = pauseRect();
+      g.globalCompositeOperation = 'destination-out'; g.shadowColor = '#000'; g.shadowBlur = 2 * RD; g.fillStyle = '#000';
+      g.beginPath(); g.roundRect ? g.roundRect(pr.x + 14, my - 9, 5, 18, 2.5) : g.rect(pr.x + 14, my - 9, 5, 18);
+      g.roundRect ? g.roundRect(pr.x + 25, my - 9, 5, 18, 2.5) : g.rect(pr.x + 25, my - 9, 5, 18); g.fill();
+      g.shadowBlur = 0; g.globalCompositeOperation = 'source-over';
+      // morning: a finger-drawn sunrise and the number
+      const lx = pr.x + pr.w + 2;
+      g.globalCompositeOperation = 'destination-out'; g.shadowColor = '#000'; g.shadowBlur = 1.5 * RD;
+      g.strokeStyle = '#000'; g.lineWidth = 2.6; g.lineCap = 'round';
+      g.beginPath(); g.arc(lx + 9, my + 5, 6, Math.PI, 0); g.moveTo(lx, my + 6.5); g.lineTo(lx + 18, my + 6.5);
+      for (let k = 0; k < 3; k++) { const a = Math.PI * (1.25 + k * 0.25); g.moveTo(lx + 9 + Math.cos(a) * 9, my + 5 + Math.sin(a) * 9); g.lineTo(lx + 9 + Math.cos(a) * 12, my + 5 + Math.sin(a) * 12); }
+      g.stroke(); g.shadowBlur = 0; g.globalCompositeOperation = 'source-over';
+      g.strokeStyle = 'rgba(36,52,70,0.3)'; g.stroke();
+      const nx = lx + 22;
+      if (hud.morn.old) wipe(g, hud.morn.old, nx, my + 1, 19, 'left', hud.morn.oldT / 0.3);
+      wipe(g, hud.morn.cur, nx, my + 1, 19, 'left', hud.morn.old ? 1 - hud.morn.oldT / 0.3 : 1);
+      g.font = font(19); const mEnd = nx + g.measureText(hud.morn.cur).width;
+      g.font = font(25); const sw = g.measureText(hud.score.cur).width;
+      const chillsX = ox + BW * S - 22 - 2 * 24 - 12;
+      const scx = clamp(W / 2, mEnd + 10 + sw / 2, chillsX - 6 - sw / 2);
+      if (hud.score.old) wipe(g, hud.score.old, scx, my + 1, 25, 'center', hud.score.oldT / 0.3 * 0.8);
+      wipe(g, hud.score.cur, scx, my + 1, 25, 'center', hud.score.old ? 1 - hud.score.oldT / 0.3 * 0.7 : 1);
+      // chills: three frost stars
+      for (let k = 0; k < 3; k++) {
+        const x = ox + BW * S - 22 - (2 - k) * 24, alive = k < G.chills;
+        const m = hud.chillMelt[k];
+        if (alive) drawStar(g, x, my, 8, G.clock * 0.3 + k, 'rgba(255,255,255,0.95)', 1.6, '#6aa9d0');
+        else {
+          if (m < 1) drawStar(g, x, my + m * 4, 8 * (1 - m * 0.7), k, `rgba(255,180,138,${0.9 * (1 - m)})`, 1.6);
+          g.globalCompositeOperation = 'destination-out'; g.fillStyle = 'rgba(0,0,0,0.55)';
+          g.beginPath(); g.arc(x, my, 3, 0, TAU); g.fill(); g.globalCompositeOperation = 'source-over';
+        }
+      }
+    }
+    // drips: clear trails running down the fog
+    g.globalCompositeOperation = 'destination-out';
+    for (const d of drips) {
+      const a = Math.min(1, d.life);
+      g.strokeStyle = `rgba(0,0,0,${0.7 * a})`; g.lineWidth = d.w; g.lineCap = 'round';
+      g.beginPath(); g.moveTo(d.x, d.y - d.len); g.lineTo(d.x, d.y); g.stroke();
+      g.fillStyle = `rgba(0,0,0,${0.9 * a})`; g.beginPath(); g.arc(d.x, d.y + 1, d.w * 1.1, 0, TAU); g.fill();
+    }
+    g.globalCompositeOperation = 'source-over';
+    ctx.drawImage(hudC, 0, 0, hudC.width, hudC.height, 0, 0, W, hh);
+    if (G.mode === 'title') return;
+    // coverage gauge
+    const gy = bandPx - 5, gx0 = ox + 16, gx1 = ox + BW * S - 16, gw = gx1 - gx0;
+    const cov = clamp((G.phase === 'clear' ? 1 : G.cover) / 1, 0, 1);
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(30,42,56,0.16)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(gx0, gy); ctx.lineTo(gx1, gy); ctx.stroke();
+    const fx = gx0 + gw * cov;
+    ctx.strokeStyle = 'rgba(169,220,242,0.55)'; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(gx0, gy); ctx.lineTo(fx, gy); ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.moveTo(gx0, gy); ctx.lineTo(fx, gy); ctx.stroke();
+    ctx.lineWidth = 0.8; ctx.beginPath();
+    for (let x = gx0 + 5; x < fx - 2; x += 6) { ctx.moveTo(x, gy); ctx.lineTo(x + 2.4, gy - 3); ctx.moveTo(x, gy); ctx.lineTo(x + 2.4, gy + 3); }
+    ctx.stroke();
+    const tx = gx0 + gw * (P ? P.target : 70) / 100;
+    ctx.strokeStyle = '#6aa9d0'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(tx, gy - 5); ctx.lineTo(tx, gy + 5); ctx.stroke();
+  }
+
+  // morning banner: a breath of fog on the glass with the number wiped through it
+  function buildBanner() {
+    const w = 220, h = 90;
+    bannerC.width = Math.ceil(w * RD); bannerC.height = Math.ceil(h * RD);
+    const g = bannerC.getContext('2d'); g.setTransform(RD, 0, 0, RD, 0, 0);
+    g.save(); g.translate(w / 2, h / 2); g.scale(1, 0.42);
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, w / 2);
+    rg.addColorStop(0, 'rgba(236,242,246,0.92)'); rg.addColorStop(0.6, 'rgba(236,242,246,0.75)'); rg.addColorStop(1, 'rgba(236,242,246,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(0, 0, w / 2, 0, TAU); g.fill(); g.restore();
+    wipe(g, 'morning ' + G.morning, w / 2, h / 2, 26, 'center', 1);
+  }
+
+  // ---------- overlays (title / paused / over) ----------
+  function wrapLines(g, text, maxW, size) {
+    g.font = font(size); const words = text.split(' '), out = []; let line = '';
+    for (const w of words) { const t = line ? line + ' ' + w : w; if (g.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t; }
+    if (line) out.push(line); return out;
+  }
+  const RULES = [
+    'Drag anywhere to steer the frost tip.',
+    'Off the frost, the tip spins a thread. Bring it back to frost to close it.',
+    'Closed pockets freeze. The biggest open space always stays clear.',
+    'A drop touching your open thread melts it. Three melts and the morning is lost.',
+    'Trap drops in a pocket to freeze them for big points.'
+  ];
+  function drawOverlay(alpha, build, thin) {
+    if (ovC.width !== Math.ceil(W * RD) || ovC.height !== Math.ceil(H * RD)) { ovC.width = Math.ceil(W * RD); ovC.height = Math.ceil(H * RD); }
+    const g = ovC.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'copy'; g.drawImage(fogC, 0, 0);
+    g.setTransform(RD, 0, 0, RD, 0, 0); g.globalCompositeOperation = 'source-over';
+    if (thin) {
+      g.globalCompositeOperation = 'destination-out';
+      const tg = g.createLinearGradient(0, H * 0.6, 0, H);
+      tg.addColorStop(0, 'rgba(0,0,0,0)'); tg.addColorStop(1, `rgba(0,0,0,${thin})`);
+      g.fillStyle = tg; g.fillRect(0, H * 0.6, W, H * 0.4); g.globalCompositeOperation = 'source-over';
+    }
+    build(g);
+    ctx.globalAlpha = alpha; ctx.drawImage(ovC, 0, 0, ovC.width, ovC.height, 0, 0, W, H); ctx.globalAlpha = 1;
+  }
+  let titleLayout = null;
+  // drops running down the fogged pane on the title, wiping clear streaks as they go
+  const tdrops = [];
+  function updateTitleDrops(dt) {
+    if (tdrops.length < 3 && (tdrops.length === 0 || Math.random() < dt * 0.5)) {
+      const r = rand(5, 8.5) * S;
+      tdrops.push({ x: rand(0.08, 0.92) * W, y: tdrops.length === 0 && G.titleT < 0.1 ? H * rand(0.4, 0.6) : -r, r, v: rand(26, 48), seed: rand(0, TAU), trail: [], hold: 0 });
+    }
+    for (const d of tdrops) {
+      // real drops stall and lurch
+      d.hold -= dt;
+      if (d.hold <= 0 && Math.random() < dt * 0.6) d.hold = rand(0.2, 0.9);
+      const v = d.hold > 0 ? 3 : d.v;
+      d.y += v * dt; d.x += Math.sin(G.titleT * 1.3 + d.seed) * 6 * dt;
+      const l = d.trail[d.trail.length - 1];
+      if (!l || Math.hypot(l[0] - d.x, l[1] - d.y) > 3) d.trail.push([d.x, d.y]);
+    }
+    for (let k = tdrops.length - 1; k >= 0; k--) if (tdrops[k].y > H + 30) tdrops.splice(k, 1);
+  }
+  function wipeTitleDrops(g) {
+    g.globalCompositeOperation = 'destination-out'; g.lineCap = 'round'; g.lineJoin = 'round';
+    for (const d of tdrops) {
+      if (d.trail.length > 1) {
+        g.strokeStyle = 'rgba(0,0,0,0.8)'; g.lineWidth = d.r * 1.25;
+        g.beginPath(); g.moveTo(d.trail[0][0], d.trail[0][1]); for (const p of d.trail) g.lineTo(p[0], p[1]); g.lineTo(d.x, d.y); g.stroke();
+      }
+      g.fillStyle = 'rgba(0,0,0,0.9)'; g.beginPath(); g.arc(d.x, d.y, d.r * 1.35, 0, TAU); g.fill();
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+  function drawTitleDrops() {
+    for (const d of tdrops) drawDrop({ x: d.x, y: d.y, r: d.r, size: 1, st: 1, falling: d.hold <= 0, vx: 0, vy: d.hold > 0 ? 0 : d.v * 2, squash: 0, stuck: false, seed: d.seed }, G.clock);
+  }
+  function drawTitle() {
+    const t = G.titleT, ty = H * 0.2, big = Math.min(66, W * 0.17);
+    drawOverlay(1, (g) => {
+      wipeTitleDrops(g);
+      wipe(g, 'Fernlace', W / 2, ty, big, 'center', easeOut(t / 0.5));
+      const sub = Math.min(15, W / 26);
+      let y = H * 0.34;
+      g.font = font(sub);
+      RULES.forEach((r, k) => {
+        const lines = wrapLines(g, r, Math.min(W - 56, 360), sub);
+        const a = easeOut((t - 0.2 - k * 0.08) / 0.35);
+        lines.forEach((ln, j) => { wipe(g, ln, W / 2, y, sub, 'center', a); y += sub * 1.35; });
+        y += sub * 0.55;
+      });
+      const pulse = 0.75 + 0.25 * Math.sin(t * 3);
+      const ta = easeOut((t - 0.6) / 0.4);
+      const tw = (g.font = font(22), g.measureText('tap to begin').width);
+      if (ta > 0) {
+        g.save(); g.beginPath(); g.rect(W / 2 - tw / 2 - 4, H * 0.8 - 20, (tw + 8) * ta, 40); g.clip();
+        wipe(g, 'tap to begin', W / 2, H * 0.8, 22, 'center', pulse); g.restore();
+      }
+      if (G.best > 0) wipe(g, 'best ' + G.best.toLocaleString('en-US'), W / 2, H * 0.8 + 34, 15, 'center', ta * 0.9);
+      g.font = font(big); titleLayout = { w: g.measureText('Fernlace').width, y: ty, h: big };
+    }, 0.6);
+    drawTitleDrops();
+    // the frost tip loops round the title, leaving a glittering thread
+    if (titleLayout) {
+      const rx = titleLayout.w / 2 + 26, ry = titleLayout.h * 0.78, c0 = W / 2, c1 = titleLayout.y;
+      const sp = 1.7, len = 3.6;
+      ctx.lineCap = 'round';
+      const pts = [];
+      for (let k = 0; k <= 60; k++) { const a = t * sp - (k / 60) * len; pts.push([c0 + Math.cos(a) * rx * (1 + 0.04 * Math.sin(a * 3)), c1 + Math.sin(a) * ry]); }
+      for (let k = 1; k < pts.length; k++) {
+        const fade = 1 - k / pts.length;
+        ctx.strokeStyle = `rgba(169,220,242,${0.3 * fade})`; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(pts[k - 1][0], pts[k - 1][1]); ctx.lineTo(pts[k][0], pts[k][1]); ctx.stroke();
+        ctx.strokeStyle = `rgba(255,255,255,${0.95 * fade})`; ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.moveTo(pts[k - 1][0], pts[k - 1][1]); ctx.lineTo(pts[k][0], pts[k][1]); ctx.stroke();
+        if (k % 3 === 0) {
+          const dx = pts[k][0] - pts[k - 1][0], dy = pts[k][1] - pts[k - 1][1], a = Math.atan2(dy, dx) + Math.PI;
+          ctx.lineWidth = 1; ctx.beginPath();
+          ctx.moveTo(pts[k][0], pts[k][1]); ctx.lineTo(pts[k][0] + Math.cos(a + 1.05) * 4, pts[k][1] + Math.sin(a + 1.05) * 4);
+          ctx.moveTo(pts[k][0], pts[k][1]); ctx.lineTo(pts[k][0] + Math.cos(a - 1.05) * 4, pts[k][1] + Math.sin(a - 1.05) * 4); ctx.stroke();
+        }
+      }
+      drawTip(ctx, pts[0][0], pts[0][1], 8, t * 0.8, 1);
+    }
+  }
+  function drawOver() {
+    const t = G.overT, a = easeOut(t / 0.6);
+    drawOverlay(a * 0.94, (g) => {
+      const big = Math.min(40, W * 0.1);
+      wipe(g, 'the morning thawed', W / 2, H * 0.22, Math.min(30, W * 0.075), 'center', easeOut((t - 0.1) / 0.4));
+      wipe(g, G.score.toLocaleString('en-US'), W / 2, H * 0.33, Math.min(64, W * 0.16), 'center', easeOut((t - 0.25) / 0.4));
+      wipe(g, G.newBest ? 'new best' : 'best ' + G.best.toLocaleString('en-US'), W / 2, H * 0.41, 19, 'center', easeOut((t - 0.4) / 0.4));
+      wipe(g, 'reached morning ' + G.morning, W / 2, H * 0.5, 17, 'center', easeOut((t - 0.5) / 0.4));
+      wipe(g, G.beads === 0 ? 'no drops frozen into beads' : (G.beads === 1 ? '1 drop frozen into a bead' : G.beads + ' drops frozen into beads'), W / 2, H * 0.5 + 26, 17, 'center', easeOut((t - 0.55) / 0.4));
+      if (t > 0.6) {
+        const tw = (g.font = font(22), g.measureText('tap to play again').width), p = easeOut((t - 0.6) / 0.5);
+        g.save(); g.beginPath(); g.rect(W / 2 - tw / 2 - 4, H * 0.68 - 20, (tw + 8) * p, 40); g.clip();
+        wipe(g, 'tap to play again', W / 2, H * 0.68, 22, 'center', 0.8 + 0.2 * Math.sin(t * 3)); g.restore();
+      }
+      void big;
+    });
+    if (G.newBest && t > 0.5) {
+      const p = clamp((t - 0.5) / 0.4, 0, 1);
+      drawStar(ctx, W / 2 - 70, H * 0.41, 9 * easeOut(p), t, 'rgba(255,255,255,0.95)', 1.6, '#6aa9d0');
+      drawStar(ctx, W / 2 + 70, H * 0.41, 9 * easeOut(p), -t, 'rgba(255,255,255,0.95)', 1.6, '#6aa9d0');
+    }
+  }
+  function drawPaused() {
+    const a = easeOut(G.pauseT / 0.35);
+    drawOverlay(a * 0.95, (g) => {
+      wipe(g, 'paused', W / 2, H * 0.4, 44, 'center', 1);
+      wipe(g, 'tap to carry on', W / 2, H * 0.4 + 46, 18, 'center', 0.9);
+      wipe(g, G.score.toLocaleString('en-US') + '  ·  morning ' + G.morning, W / 2, H * 0.4 + 82, 15, 'center', 0.8);
+    });
+  }
+
+  // ---------- drawing the pane ----------
+  function drawTip(g, x, y, r, rot, alpha) {
+    g.save(); g.globalAlpha = alpha;
+    const halo = g.createRadialGradient(x, y, 0, x, y, r * 2.2);
+    halo.addColorStop(0, 'rgba(169,220,242,0.5)'); halo.addColorStop(1, 'rgba(169,220,242,0)');
+    g.fillStyle = halo; g.beginPath(); g.arc(x, y, r * 2.2, 0, TAU); g.fill();
+    drawStar(g, x, y, r, rot, '#ffffff', Math.max(1.1, r * 0.2), '#6aa9d0');
+    g.restore();
+  }
+  function drawDrop(d, T) {
+    let r = d.r, alpha = 1, grow = 1;
+    if (d.st < 0.8) {
+      // fog ring swelling into the drop
+      const p = clamp(d.st / 0.8, 0, 1);
+      ctx.strokeStyle = `rgba(255,255,255,${0.35 * (1 - p) + 0.1})`; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(d.x, d.y, r * (1.6 - 0.6 * p), 0, TAU); ctx.stroke();
+      grow = easeOut(p); alpha = 0.3 + 0.7 * p;
+      if (grow < 0.05) return;
+    }
+    const fall = d.falling && d.st >= 0.8;
+    const sp = Math.hypot(d.vx, d.vy), st = clamp(sp / 1200, 0, 0.1);
+    let sx = 1, sy = 1;
+    if (fall) { sx = 1 - st * 0.5; sy = 1 + st; } else if (sp > 1) { sx = 1 + st; sy = 1 - st * 0.5; }
+    const sq = d.squash; if (sq > 0) { const w = Math.sin(sq * 10) * sq * 0.12; sx += w; sy -= w; }
+    const qx = d.stuck ? Math.sin(T * 40 + d.seed) * 0.4 : 0;
+    ctx.save(); ctx.translate(d.x + qx, d.y); ctx.scale(sx * grow, sy * grow); ctx.globalAlpha = alpha * (G.phase === 'clear' ? G.frostAlpha : 1);
+    // soft shadow
+    ctx.fillStyle = 'rgba(30,42,56,0.16)'; ctx.beginPath(); ctx.arc(2, 2.2, r, 0, TAU); ctx.fill();
+    // body: refraction, dark on top, warm light below
+    const gr = ctx.createLinearGradient(0, -r, 0, r);
+    gr.addColorStop(0, 'rgba(80,101,124,0.92)'); gr.addColorStop(0.45, 'rgba(122,134,150,0.85)'); gr.addColorStop(1, 'rgba(255,227,198,0.95)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(61,79,99,0.4)'; ctx.lineWidth = 0.9; ctx.stroke();
+    // caustic crescent
+    ctx.strokeStyle = 'rgba(255,240,220,0.85)'; ctx.lineWidth = Math.max(1, r * 0.14);
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.72, Math.PI * 0.25, Math.PI * 0.75); ctx.stroke();
+    // specular
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath(); ctx.ellipse(-r * 0.38, -r * 0.42, r * 0.26, r * 0.15, -0.6, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.beginPath(); ctx.arc(-r * 0.05, -r * 0.62, r * 0.07, 0, TAU); ctx.fill();
+    // fat drops show warm thawing
+    if (d.size >= 3) {
+      const pulse = 0.5 + 0.5 * Math.sin(T * 6 + d.seed);
+      ctx.strokeStyle = `rgba(255,180,138,${0.25 + 0.25 * pulse})`; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(0, 0, r + 2.5 + pulse, 0, TAU); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawBead(b, T) {
+    const age = T - b.born;
+    if (age < 0) return;
+    const cloud = clamp(age / 0.3, 0, 1);
+    const r = b.r * (1 + 0.25 * Math.max(0, 1 - age / 0.25) * (age < 0.3 ? 1 : 0));
+    ctx.save(); ctx.translate(b.x, b.y); ctx.globalAlpha = G.frostAlpha;
+    const gr = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r);
+    gr.addColorStop(0, '#ffffff'); gr.addColorStop(0.55, '#dff4ff'); gr.addColorStop(1, 'rgba(156,196,218,0.9)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+    if (cloud < 1) { // clouding over from the outside in
+      ctx.fillStyle = 'rgba(80,101,124,0.8)'; ctx.beginPath(); ctx.arc(0, 0, r * (1 - cloud), 0, TAU); ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 0.7; ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.stroke();
+    // six-point sparkle (pops on freeze, then twinkles)
+    const tw = age < 0.6 ? Math.sin(clamp((age - 0.25) / 0.35, 0, 1) * Math.PI) * 2.2 : 0.55 + 0.45 * Math.sin(T * 2 + b.sp);
+    if (tw > 0.05) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 0.8; ctx.beginPath();
+      const L = r * 0.55 * tw + 1.5;
+      for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3 + 0.26; ctx.moveTo(-r * 0.3, -r * 0.3); ctx.lineTo(-r * 0.3 + Math.cos(a) * L, -r * 0.3 + Math.sin(a) * L); }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawThread(T) {
+    if (threadPts.length < 1) return;
+    const pts = threadPts.concat([{ x: tip.x, y: tip.y }]);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(169,220,242,0.35)'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k].x, pts[k].y); ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.7; ctx.stroke();
+    // side needles like a single frost quill
+    ctx.lineWidth = 0.8; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.beginPath();
+    let acc = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k], d = Math.hypot(b.x - a.x, b.y - a.y); acc += d;
+      if (acc >= 6 && d > 0.01) {
+        acc = 0; const ang = Math.atan2(a.y - b.y, a.x - b.x), L = 3.2;
+        ctx.moveTo(b.x, b.y); ctx.lineTo(b.x + Math.cos(ang + 1.05) * L, b.y + Math.sin(ang + 1.05) * L);
+        ctx.moveTo(b.x, b.y); ctx.lineTo(b.x + Math.cos(ang - 1.05) * L, b.y + Math.sin(ang - 1.05) * L);
+      }
+    }
+    ctx.stroke();
+    // glitter
+    for (let k = 0; k < pts.length; k += 5) {
+      const tw = Math.sin(T * 7 + k * 1.7);
+      if (tw > 0.7) { ctx.fillStyle = `rgba(255,255,255,${(tw - 0.7) * 3})`; ctx.fillRect(pts[k].x - 0.8, pts[k].y - 0.8, 1.6, 1.6); }
+    }
+  }
+  function drawParts() {
+    for (const p of parts) {
+      const a = clamp(p.life / p.max, 0, 1);
+      if (p.kind === 'warm') {
+        const rr = p.size * (1.4 - a * 0.4);
+        const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, rr);
+        g.addColorStop(0, `rgba(255,180,138,${0.7 * a})`); g.addColorStop(1, 'rgba(255,180,138,0)');
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, rr, 0, TAU); ctx.fill();
+      } else if (p.kind === 'meltbead') {
+        ctx.fillStyle = `rgba(255,236,220,${0.9 * a})`; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+        ctx.fillStyle = `rgba(80,101,124,${0.35 * a})`; ctx.beginPath(); ctx.arc(p.x, p.y - p.size * 0.4, p.size * 0.55, 0, TAU); ctx.fill();
+      } else if (p.kind === 'spray') {
+        ctx.fillStyle = `rgba(210,220,230,${0.85 * a})`; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+      } else if (p.kind === 'wet') {
+        ctx.fillStyle = `rgba(80,101,124,${0.3 * a})`; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+      } else {
+        ctx.fillStyle = `rgba(255,255,255,${a})`;
+        const s = p.size * (p.kind === 'glint' ? 1 : 1.2);
+        ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+        if (p.size > 1.2) { ctx.fillRect(p.x - s * 1.5, p.y - 0.25, s * 3, 0.5); ctx.fillRect(p.x - 0.25, p.y - s * 1.5, 0.5, s * 3); }
+      }
+    }
+  }
+  function drawPops() {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const q of pops) {
+      const p = q.t / q.dur, a = p < 0.15 ? p / 0.15 : 1 - smooth((p - 0.5) / 0.5);
+      const y = q.y - easeOut(p) * 22, sc = 1 + 0.25 * Math.max(0, 1 - q.t / 0.18);
+      ctx.font = font(q.size * sc);
+      ctx.lineJoin = 'round'; ctx.lineWidth = 3.2;
+      ctx.strokeStyle = `rgba(30,42,56,${0.38 * a})`; ctx.strokeText(q.text, q.x + 0.5, y + 1);
+      ctx.fillStyle = `rgba(30,42,56,${0.3 * a})`; ctx.fillText(q.text, q.x + 0.8, y + 1.6);
+      ctx.globalAlpha = a; ctx.fillStyle = q.color; ctx.fillText(q.text, q.x, y); ctx.globalAlpha = 1;
+    }
+  }
+
+  function render() {
+    const T = G.clock;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    ctx.drawImage(bgC, 0, 0, bgC.width, bgC.height, 0, 0, W, H);
+    // bokeh drifting outside
+    for (const b of bokeh) {
+      const a = b.a * (0.85 + 0.15 * Math.sin(T * 0.3 + b.ph));
+      ctx.globalAlpha = a; ctx.drawImage(bokehC, b.x - b.r, b.y - b.r, b.r * 2, b.r * 2);
+    }
+    ctx.globalAlpha = 1;
+    let shx = 0, shy = 0;
+    if (G.shake > 0.1) { shx = rand(-1, 1) * G.shake; shy = rand(-1, 1) * G.shake; }
+    ctx.save(); ctx.translate(ox + shx, oy + shy); ctx.scale(S, S);
+    // wet streaks
+    if (streaks.length) {
+      ctx.lineCap = 'round';
+      for (const s of streaks) {
+        const a = 1 - (T - s.t) / 2; if (a <= 0) continue;
+        ctx.strokeStyle = `rgba(60,80,100,${0.09 * a})`; ctx.lineWidth = s.w;
+        ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
+      }
+    }
+    // thaw rings around fat drops
+    for (const d of drops) if (d.size >= 3 && d.st >= 0.8) {
+      const rr = d.r + 6;
+      const g = ctx.createRadialGradient(d.x, d.y, d.r, d.x, d.y, rr + 4);
+      g.addColorStop(0, 'rgba(30,42,56,0)'); g.addColorStop(0.5, 'rgba(30,42,56,0.12)'); g.addColorStop(1, 'rgba(30,42,56,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(d.x, d.y, rr + 4, 0, TAU); ctx.fill();
+    }
+    updateFrostLayer();
+    const UH = maskRows * CELL;
+    ctx.globalAlpha = G.frostAlpha;
+    ctx.drawImage(frostC, 0, 0, frostC.width, frostC.height, 0, 0, BW, UH);
+    if (shineOn) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.imageSmoothingEnabled = true;
+      if (animBox && !(G.phase === 'clear')) {
+        const c0 = Math.max(0, animBox[0] - 1), r0 = Math.max(0, animBox[1] - 1), c1 = Math.min(COLS, animBox[2] + 2), r1 = Math.min(maskRows, animBox[3] + 2);
+        ctx.drawImage(shineC, c0, r0, c1 - c0, r1 - r0, c0 * CELL, r0 * CELL, (c1 - c0) * CELL, (r1 - r0) * CELL);
+      } else ctx.drawImage(shineC, 0, 0, COLS, maskRows, 0, 0, BW, UH);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+    // twinkling sparkles in the frost
+    const md = maskImg.data;
+    for (const s of sparkles) {
+      const i = cellAt(s.x, s.y); if (md[i * 4 + 3] < 250) continue;
+      const tw = Math.sin(T * s.sp + s.ph); if (tw < 0.4) continue;
+      const a = (tw - 0.4) / 0.6; ctx.fillStyle = `rgba(255,255,255,${a})`;
+      const z = 1 / S;
+      ctx.fillRect(s.x - z / 2, s.y - z / 2, z, z);
+      if (s.big && a > 0.5) { ctx.fillRect(s.x - z * 2, s.y - z * 0.2, z * 4, z * 0.4); ctx.fillRect(s.x - z * 0.2, s.y - z * 2, z * 0.4, z * 4); }
+    }
+    ctx.globalAlpha = 1;
+    for (const b of beads) drawBead(b, T);
+    for (const d of drops) if (d.st >= 0) drawDrop(d, T);
+    if (G.mode !== 'title') {
+      drawThread(T);
+      if (G.phase === 'run' || G.phaseT > 1.45) {
+        const blink = tip.safe > 0 ? (Math.floor(tip.safe * 10) % 2 ? 0.25 : 1) : 1;
+        const tw = (T % 1) < 0.12 ? 1.18 : 1;
+        drawTip(ctx, tip.x, tip.y, 7 * (1 + tip.pop * 0.45) * tw, tip.rot, blink);
+      }
+    }
+    drawParts();
+    drawPops();
+    // morning banner
+    if (G.banner > 0 && G.mode === 'play') {
+      const a = G.banner > 1.5 ? (1.8 - G.banner) / 0.3 : Math.min(1, G.banner / 0.6);
+      ctx.globalAlpha = clamp(a, 0, 1);
+      ctx.drawImage(bannerC, 0, 0, bannerC.width, bannerC.height, BW / 2 - 110, BH * 0.3 - 45, 220, 90);
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+    // warm light rising (morning clear) and room warming
+    const warm = Math.max(G.warm, G.mode === 'play' && G.phase === 'run' ? (G.mt > 75 ? 0.22 : G.mt > 40 ? 0.12 : 0) : 0);
+    if (warm > 0.01) {
+      const g = ctx.createLinearGradient(0, H, 0, H * 0.3);
+      g.addColorStop(0, `rgba(255,180,138,${0.45 * warm})`); g.addColorStop(1, 'rgba(255,180,138,0)');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    }
+    if (G.flash > 0) { ctx.fillStyle = `rgba(255,255,255,${0.5 * G.flash})`; ctx.fillRect(0, 0, W, H); }
+    drawHud();
+    if (G.mode === 'title') drawTitle();
+    else if (G.mode === 'paused') drawPaused();
+    else if (G.mode === 'over') drawOver();
+  }
+
+  // ---------- boot ----------
+  function onResize(s) {
+    W = s.w; H = s.h; DPR = s.dpr;
+    const regrid = layout();
+    buildBackground(); buildFog(); buildFern();
+    if (regrid || !P) {
+      if (G.mode === 'title' || !P) { P = params(1); resetBoard(true); tip.x = tip.tx = BW / 2; tip.y = tip.ty = BH - 6; tip.cell = cellAt(tip.x, tip.y); }
+      else startMorning(G.morning);
+    }
+    buildBanner();
+    maskDirty = true; edgeDirty = true; fullCompose = true; lastEdge = -99;
+    updateFrostLayer();
+  }
+  ctx = kit.fitCanvas(cv, onResize);
+  G.melts = 0;
+
+  window.__game = {
+    state: () => ({ mode: G.mode, score: G.score }),
+    info: () => ({ morning: G.morning, chills: G.chills, cover: Math.round(G.cover * 1000) / 10, drops: drops.length, beads: G.beads, phase: G.phase, perf: { u: +perf.u.toFixed(2), r: +perf.r.toFixed(2), max: +perf.max.toFixed(1) } }),
+    demo(on) {
+      demo = !!on; ai.wps = []; ai.i = 0; ai.wait = 0.3; ai.retreat = false;
+      if (demo && G.mode === 'title') startRun();
+      if (demo && G.mode === 'paused') resume();
+      if (!demo) { tip.tx = tip.x; tip.ty = tip.y; }
+    }
+  };
+
+  const perf = { u: 0, r: 0, max: 0 };
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+    const p0 = performance.now();
+    // Autopilot runs the sim at 3x so attract/store shots show a pane mid-freeze.
+    const steps = demo && G.mode === 'play' ? 3 : 1;
+    for (let k = 0; k < steps; k++) update(dt);
+    const p1 = performance.now();
+    render();
+    const p2 = performance.now();
+    perf.u = perf.u * 0.95 + (p1 - p0) * 0.05; perf.r = perf.r * 0.95 + (p2 - p1) * 0.05; perf.max = Math.max(perf.max * 0.995, p2 - p0);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

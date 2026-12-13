@@ -1,0 +1,9 @@
+{
+  "appName": "Fernlace",
+  "subtitle": "Trace frost, freeze the drops",
+  "description": "Fernlace is a one-finger arcade game about frost growing across a cold pane of glass. You steer a single crystal of frost. Out on the clear glass it spins a fine thread behind it, and when you bring that thread back to frost, every pocket you cut off freezes over in fern-shaped ice. Freeze enough of the glass and the morning is yours.\n\nThe glass is wet, though. Warm drops bead up near the top and run downhill. They slide along the ledges of your frost, gather in the low corners and merge into fat drops that start melting your ice back. If a drop touches your thread before you close it, the thread melts. Three melts and the run is over.\n\nThe trick is to turn the water against itself. Close a small loop anywhere, even around a drop, and the drop freezes into a glittering ice bead worth big points. Catch two or three in one loop to multiply them. Every new morning brings more drops, running faster, and a higher target.\n\nEverything is drawn like a close-up photograph of dawn frost: fine white feathers of ice in sharp focus, a soft blurred sunrise behind the glass, and a score written with a fingertip in the fog. Quick runs, a calm cold mood and a best score to beat. Plays fully offline. No ads. No tracking. No in-app purchases.",
+  "keywords": "frost,ice,winter,loop,trace,draw,capture,territory,area,arcade,crystal,raindrop,calm,line,fill",
+  "promo": "Steer a frost crystal across wet glass, close loops to freeze the space you cut off, and trap running drops in ice before they melt your line.",
+  "category": "GAMES_ARCADE",
+  "reviewNote": "Tap to start, then drag anywhere to steer the frost tip; lead its thread across clear glass and back onto frost to freeze the area you enclose. Water drops that touch an open thread melt it, and three melts end the run."
+}
