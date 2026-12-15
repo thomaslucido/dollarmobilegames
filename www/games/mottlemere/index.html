@@ -1,0 +1,1278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0f2a3a">
+<link rel="icon" href="data:,">
+<title>Mottlemere</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0f2a3a;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  canvas{display:block;touch-action:none}
+  #sa{position:fixed;left:0;top:0;width:0;height:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);visibility:hidden;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="sa"></div>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  const kit = GameKit.init({ slug: 'mottlemere', backColor: '#f6efe2' });
+  const cv = document.getElementById('c');
+  const sa = document.getElementById('sa');
+
+  // ---------- constants ----------
+  const TAU = Math.PI * 2;
+  const BW = 360, STRIP = 76, RIM = 6;
+  const CORE_A = 64, CAP_R = 72, CAP_A = CAP_R * CAP_R;
+  const SCRIPT = '"Snell Roundhand","Apple Chancery","Brush Script MT","Segoe Script",cursive';
+  const NUM = 'Georgia,"Times New Roman",serif';
+  const C = {
+    bath: '#173a4f', veins: ['#1f4a62', '#122f41', '#20516a', '#0f2a3a', '#265870', '#183f55'], pale: '#f2ece0', veinEdge: '#0d2533',
+    shadow: '#0b2230', cream: '#fff6e6', paper: '#efe5d0', chain: '#d7ceba', pencil: '#5a5048', strip: '#0f2a3a', twine: '#d9c7a5',
+    peg: '#b8875a', spring: '#c9d2d6', plate: '#f6efe2', rose: '#e05a7a', plateText: '#173a4f', hud: '#f6efe2',
+    combBar: '#3a2a22', combGrain: '#4a372c', tine: '#c9d2d6', zinc: '#8fa3ad', zincIn: '#5d7380', grey: '#9aa1a3'
+  };
+  function hex(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
+  function mix(a, b, t) { const A = hex(a), B = hex(b); return '#' + A.map((v, k) => Math.round(v + (B[k] - v) * t).toString(16).padStart(2, '0')).join(''); }
+  function rgba(h, a) { const [r, g, b] = hex(h); return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')'; }
+  const INKS = [['#f2ece0', '#e2dacb'], ['#f2a93b', '#dd9832'], ['#e05a7a', '#c94c6a'], ['#4fbf9a', '#45ad8b']]
+    .map(([f, i]) => ({ f, i, m: mix(f, '#ffffff', 0.35) }));
+  const U = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeOut = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInOut = (t) => { t = clamp(t, 0, 1); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+  const fmt = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+  // ---------- difficulty (n = sheet number) ----------
+  const D = {
+    target: (n) => Math.min(24, 12 + n),
+    heavy: (n) => Math.min(0.34, 0.16 + 0.02 * (n - 1)),
+    heavyMax: (n) => Math.min(2.2, 1.6 + 0.04 * n),
+    speed: (n) => Math.min(1.8, 1 + 0.06 * (n - 1)),
+    lean: (n) => (n < 5 ? 0 : Math.min(24, 10 + 2 * (n - 5))),
+    combEvery: (n) => Math.max(12, 24 - 1.5 * (Math.max(3, n) - 3))
+  };
+  const WINDOWS = [[14, 30], [18, 33], [22, 36], [26, 40], [30, 43], [34, 46], [38, 49], [42, 52]];
+  const SLOTS = [104, 134, 226, 256];
+  const lineY = (x) => { const t = x / BW; return -66 + 32 * t * (1 - t); };
+
+  // ---------- state ----------
+  let ctx = null, W = 0, H = 0, DPR = 1, S = 1, OX = 0, OY = 0, BH = 640, safeT = 0, safeB = 0, T = 0;
+  const G = {
+    mode: 'title', score: 0, best: kit.best(), t: 0, n: 0, lives: 3, inRow: 0, printed: 0, mostBands: 0, tooBig: 0,
+    nextSheet: 0.8, combT: 0, combOn: false, combDir: 0, lastMin: 0, overT: 0, overWhy: '', newBest: false, spawnT: 0,
+    recent: [], shake: 0, sx: 0, sy: 0, crumple: [-1, -1, -1], lifePop: 0, streakPop: 0
+  };
+  let P = null;
+  let blooms = [], soaks = [], fx = [], rings = [], pops = [], line = [], drops = [], spoiled = [], peels = [];
+  let sheet = null, flyer = null, comb = null;
+  let demo = false, silent = false;
+  const drag = { on: false, id: null, lx: 0, ly: 0, dx: 0, dy: 0 };
+  const bg = document.createElement('canvas');
+  const bctx = bg.getContext('2d');
+  let bgDirty = true, polys = [];
+
+  // ---------- layout ----------
+  function readSafe() {
+    try { const cs = getComputedStyle(sa); safeT = parseFloat(cs.paddingTop) || 0; safeB = parseFloat(cs.paddingBottom) || 0; } catch (e) { safeT = safeB = 0; }
+  }
+  function layout() {
+    readSafe();
+    const avail = H - safeT - safeB;
+    S = Math.min(W / BW, avail / (STRIP + 520));
+    OX = (W - BW * S) / 2;
+    OY = safeT + STRIP * S;
+    BH = clamp((H - safeB - OY) / S, 420, 820);
+    bgDirty = true;
+    if (P) { P.x = clamp(P.x, RIM + 4, BW - RIM - 4); P.y = clamp(P.y, RIM + 4, BH - RIM - 4); }
+    if (sheet) { sheet.y = clamp(sheet.y, 40, BH - 40); }
+  }
+  ctx = kit.fitCanvas(cv, (s) => { W = s.w; H = s.h; DPR = s.dpr; layout(); });
+
+  // ---------- sound (own tiny WebAudio voice, silent until first touch) ----------
+  let AC = null, master = null, noiseBuf = null;
+  function unlockAudio() {
+    try {
+      if (!AC) { AC = new (window.AudioContext || window.webkitAudioContext)(); master = AC.createGain(); master.gain.value = 0.55; master.connect(AC.destination); }
+      if (AC.state === 'suspended') AC.resume();
+    } catch (e) { AC = null; }
+  }
+  function tone(f, dur, o) {
+    o = o || {};
+    if (!AC || silent) return;
+    try {
+      const t = AC.currentTime + (o.delay || 0);
+      const osc = AC.createOscillator(), g = AC.createGain();
+      osc.type = o.type || 'sine'; osc.frequency.setValueAtTime(f, t);
+      if (o.to) osc.frequency.exponentialRampToValueAtTime(o.to, t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(o.vol || 0.08, t + (o.attack || 0.008));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(g); g.connect(master); osc.start(t); osc.stop(t + dur + 0.03);
+    } catch (e) {}
+  }
+  function noise(dur, o) {
+    o = o || {};
+    if (!AC || silent) return;
+    try {
+      if (!noiseBuf) { noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate); const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+      const t = AC.currentTime + (o.delay || 0);
+      const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+      const f = AC.createBiquadFilter(); f.type = o.type || 'bandpass'; f.frequency.setValueAtTime(o.freq || 1500, t); f.Q.value = o.q || 1;
+      if (o.to) f.frequency.exponentialRampToValueAtTime(o.to, t + dur);
+      const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(o.vol || 0.05, t + (o.attack || 0.005));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f); f.connect(g); g.connect(master); src.start(t); src.stop(t + dur + 0.05);
+    } catch (e) {}
+  }
+  const sfx = {
+    plip(b, nb) { const f = clamp(1500 / Math.sqrt(b), 280, 1100); tone(f, 0.13, { to: f * 0.62, vol: 0.07 }); if (nb) tone(f * 1.5, 0.16, { to: f * 1.5 * 0.7, vol: 0.03, delay: 0.02 }); },
+    print(streak) { noise(0.2, { freq: 2400, q: 0.7, vol: 0.07, to: 900 }); tone(660, 0.5, { type: 'triangle', vol: 0.05, delay: 0.14 }); tone(660 * Math.pow(2, (2 + streak * 2) / 12), 0.65, { type: 'triangle', vol: 0.05, delay: 0.3 }); },
+    steal() { tone(260, 0.32, { to: 110, vol: 0.09 }); tone(200, 0.3, { to: 140, vol: 0.04, delay: 0.06, type: 'triangle' }); },
+    sink() { tone(320, 1.3, { to: 70, vol: 0.09, attack: 0.05 }); },
+    tick() { noise(0.035, { type: 'highpass', freq: 3500, vol: 0.04 }); },
+    sweep() { noise(2.6, { freq: 500, to: 1800, q: 0.6, vol: 0.035, attack: 0.5 }); },
+    crumple() { noise(0.28, { type: 'lowpass', freq: 2200, vol: 0.08 }); noise(0.12, { freq: 3000, vol: 0.04, delay: 0.08 }); },
+    paper() { noise(0.25, { freq: 1200, q: 0.5, vol: 0.025, attack: 0.08 }); },
+    small() { tone(520, 0.12, { type: 'triangle', vol: 0.025 }); },
+    big() { tone(240, 0.16, { type: 'triangle', vol: 0.04 }); }
+  };
+  const buzz = (s) => { if (!silent) kit.buzz(s); };
+
+  // ---------- the marbled bath background ----------
+  function marbleDrop(cx, cy, R, col, a) {
+    const R2 = R * R;
+    for (const pl of polys) {
+      const p = pl.p;
+      for (let i = 0; i < p.length; i += 2) {
+        const dx = p[i] - cx, dy = p[i + 1] - cy;
+        const d2 = dx * dx + dy * dy || 1e-6;
+        const f = Math.sqrt(1 + R2 / d2);
+        p[i] = cx + dx * f; p[i + 1] = cy + dy * f;
+      }
+    }
+    const p = [];
+    for (let k = 0; k < 96; k++) { const t = k / 96 * TAU; p.push(cx + Math.cos(t) * R, cy + Math.sin(t) * R); }
+    polys.push({ p, col, a });
+  }
+  function edgeVisible(x0, y0, x1, y1) {
+    return Math.max(x0, x1) > -30 && Math.min(x0, x1) < BW + 30 && Math.max(y0, y1) > -30 && Math.min(y0, y1) < BH + 30;
+  }
+  function subdivide() {
+    let total = 0;
+    const keep = [];
+    for (const pl of polys) {
+      const p = pl.p, n = p.length >> 1, q = [];
+      let minx = 1e9, maxx = -1e9, miny = 1e9, maxy = -1e9;
+      for (let i = 0; i < n; i++) {
+        const x0 = p[2 * i], y0 = p[2 * i + 1], j = (i + 1) % n, x1 = p[2 * j], y1 = p[2 * j + 1];
+        q.push(x0, y0);
+        if (x0 < minx) minx = x0; if (x0 > maxx) maxx = x0; if (y0 < miny) miny = y0; if (y0 > maxy) maxy = y0;
+        if (edgeVisible(x0, y0, x1, y1)) {
+          const L = Math.hypot(x1 - x0, y1 - y0);
+          if (L > 8) { const m = Math.min(80, Math.ceil(L / 8)); for (let k = 1; k < m; k++) q.push(x0 + (x1 - x0) * k / m, y0 + (y1 - y0) * k / m); }
+        }
+      }
+      if (maxx < -30 || minx > BW + 30 || maxy < -30 || miny > BH + 30) continue; // wholly off the bath
+      pl.p = q; total += q.length >> 1; keep.push(pl);
+    }
+    polys = keep;
+    let i = 0, guard = 0;
+    while (total > 15000 && guard++ < 600 && polys.length) {
+      const pl = polys[i % polys.length]; i++;
+      const n = pl.p.length >> 1;
+      if (n > 48) { const q = []; for (let k = 0; k < n; k += 2) q.push(pl.p[2 * k], pl.p[2 * k + 1]); total -= n - (q.length >> 1); pl.p = q; }
+    }
+  }
+  // tine rule: P' = P + M * alpha*lambda / (|(P-B).N| + lambda), with tines every `sp` along N
+  function combVerts(Mx, My, sp, ph, alpha, lam, gate) {
+    const Nx = -My, Ny = Mx;
+    for (const pl of polys) {
+      const p = pl.p, f = pl.f;
+      for (let i = 0; i < p.length; i += 2) {
+        if (gate !== undefined) { if (f[i >> 1] || p[i] * Mx + p[i + 1] * My > gate) continue; f[i >> 1] = 1; }
+        let s = (p[i] * Nx + p[i + 1] * Ny - ph) % sp; if (s < 0) s += sp;
+        const d = Math.min(s, sp - s);
+        const disp = alpha * lam / (d + lam);
+        p[i] += Mx * disp; p[i + 1] += My * disp;
+      }
+    }
+  }
+  function marbleNew() {
+    polys = [];
+    for (let k = 0; k < 34; k++) {
+      const pale = k % 9 === 8;
+      marbleDrop(U(-10, BW + 10), U(-10, BH + 10), U(26, 70), pale ? C.pale : C.veins[(Math.random() * 6) | 0], pale ? 0.1 : 1);
+    }
+    subdivide();
+    combVerts(0, 1, 58, U(0, 58), 20, 12);
+    subdivide();
+    bgDirty = true;
+  }
+  function renderBg() {
+    const pw = Math.max(1, Math.ceil(BW * S * DPR)), ph = Math.max(1, Math.ceil(BH * S * DPR));
+    if (bg.width !== pw || bg.height !== ph) { bg.width = pw; bg.height = ph; }
+    const g = bctx;
+    g.setTransform(S * DPR, 0, 0, S * DPR, 0, 0);
+    g.globalAlpha = 1; g.fillStyle = C.bath; g.fillRect(0, 0, BW, BH);
+    g.lineWidth = 1; g.lineJoin = 'round';
+    for (const pl of polys) {
+      const p = pl.p; if (p.length < 6) continue;
+      g.beginPath(); g.moveTo(p[0], p[1]);
+      for (let i = 2; i < p.length; i += 2) g.lineTo(p[i], p[i + 1]);
+      g.closePath();
+      g.globalAlpha = pl.a; g.fillStyle = pl.col; g.fill();
+      g.globalAlpha = pl.a < 1 ? 0.15 : 0.35; g.strokeStyle = C.veinEdge; g.stroke();
+    }
+    g.globalAlpha = 1;
+    const vg = g.createRadialGradient(BW / 2, BH / 2, Math.min(BW, BH) * 0.32, BW / 2, BH / 2, Math.hypot(BW, BH) * 0.58);
+    vg.addColorStop(0, rgba(C.shadow, 0)); vg.addColorStop(1, rgba(C.shadow, 0.62));
+    g.fillStyle = vg; g.fillRect(0, 0, BW, BH);
+    bgDirty = false;
+  }
+
+  // ---------- the player's ink ----------
+  function newPlayer(x, y, alive) {
+    return { x, y, vx: 0, vy: 0, kx: 0, ky: 0, r: 8, vr: 8, bands: [], safe: 1.6, safeKind: 'print', jig: 0, hide: 0,
+      sinkT: -1, dir: -Math.PI / 2, mv: 0, inSheet: false, ghost: 0, ghostR: 0, dragged: false, st: 0, sd: 0, alive: alive !== false };
+  }
+  function recalcR() { let a = CORE_A; for (const b of P.bands) a += b.a; P.r = Math.sqrt(a); }
+  function capSpeed() { return 300 * Math.pow(8 / P.r, 0.3); }
+  function addArea(c, a) {
+    const bands = P.bands, outer = bands[bands.length - 1];
+    let nb = false;
+    if (outer && outer.c === c) outer.a += a; else { bands.push({ c, a }); nb = true; }
+    let sum = 0; for (const b of bands) sum += b.a;
+    const room = CAP_A - CORE_A;
+    if (sum > room) { // at the size cap: bands still change, area does not grow
+      const last = bands[bands.length - 1];
+      const keep = Math.min(last.a, room * 0.28);
+      last.a = keep;
+      let rest = 0; for (let i = 0; i < bands.length - 1; i++) rest += bands[i].a;
+      const f = rest > 0 ? (room - keep) / rest : 0;
+      for (let i = 0; i < bands.length - 1; i++) bands[i].a *= f;
+      if (bands.length === 1) last.a = room;
+    }
+    recalcR();
+    return nb;
+  }
+  function inkRings(bands, scale) {
+    const out = [], rads = []; let a = CORE_A;
+    for (const b of bands) { a += b.a; rads.push(Math.sqrt(a)); }
+    for (let i = bands.length - 1; i >= 0 && out.length < 16; i--) out.push({ rad: rads[i] * scale, c: bands[i].c });
+    return out;
+  }
+
+  // ---------- blooms ----------
+  function current(x, y) {
+    const k = Math.min(1.6, 1 + 0.05 * (Math.max(1, G.n) - 1));
+    return [12 * Math.sin(y / 90 + T * 0.2) * k, 9 * Math.cos(x / 110 - T * 0.15) * k];
+  }
+  function pickColour() {
+    let c, guard = 0;
+    do { c = (Math.random() * 4) | 0; } while (G.recent.includes(c) && guard++ < 20);
+    G.recent.push(c); if (G.recent.length > 2) G.recent.shift();
+    return c;
+  }
+  function rollSize() {
+    const n = Math.max(1, G.n), ref = Math.max(P && P.alive ? P.r : 10, 10), hv = D.heavy(n), q = Math.random();
+    if (q < hv) return { b: Math.min(70, ref * U(1.25, D.heavyMax(n))), heavy: true };
+    if (q < hv + 0.25) return { b: ref * U(0.7, 1.05), heavy: false };
+    return { b: Math.max(4, ref * U(0.35, 0.7)), heavy: false };
+  }
+  function makeBloom(x, y, h, b, heavy, c) {
+    return { x, y, h, sp: U(16, 34), b, heavy, c, seed: U(0, TAU), age: 0, lx: 0, ly: 0, vx: 0, vy: 0, st: 0, sd: 0, born: 1, dash: U(0, 9) };
+  }
+  function spawnEdge() {
+    const { b, heavy } = rollSize();
+    const e = (Math.random() * 4) | 0;
+    let x, y;
+    const ry = () => U(RIM + b, Math.max(RIM + b + 1, BH - RIM - b)), rx = () => U(RIM + b, Math.max(RIM + b + 1, BW - RIM - b));
+    if (e === 0) { x = RIM - b; y = ry(); } else if (e === 1) { x = BW - RIM + b; y = ry(); }
+    else if (e === 2) { y = RIM - b; x = rx(); } else { y = BH - RIM + b; x = rx(); }
+    const h = Math.atan2(BH / 2 - y, BW / 2 - x) + U(-1, 1) * 35 * Math.PI / 180;
+    blooms.push(makeBloom(x, y, h, b, heavy, pickColour()));
+  }
+  function populate() {
+    blooms = [];
+    const want = D.target(Math.max(1, G.n));
+    for (let i = 0; i < want; i++) {
+      for (let tries = 0; tries < 30; tries++) {
+        const { b, heavy } = rollSize();
+        const x = U(RIM + b, BW - RIM - b), y = U(RIM + b, BH - RIM - b);
+        if (P && P.alive && Math.hypot(x - P.x, y - P.y) < P.r + b + (heavy || b > P.r ? 120 : 30)) continue;
+        if (blooms.some((o) => Math.hypot(o.x - x, o.y - y) < o.b + b + 6)) continue;
+        const bl = makeBloom(x, y, U(0, TAU), b, heavy, pickColour());
+        bl.age = U(2, 8); bl.born = 0;
+        blooms.push(bl); break;
+      }
+    }
+  }
+  function updateBlooms(dt) {
+    const n = Math.max(1, G.n), sm = D.speed(n);
+    const playing = G.mode === 'play' && P && P.alive;
+    const lean = playing ? D.lean(n) : 0;
+    if (blooms.length < D.target(n)) { G.spawnT -= dt; if (G.spawnT <= 0) { spawnEdge(); G.spawnT = 0.35; } }
+    else G.spawnT = Math.min(G.spawnT, 0.35);
+    for (let i = blooms.length - 1; i >= 0; i--) {
+      const bl = blooms[i];
+      bl.age += dt; bl.born = Math.min(1, bl.born + dt * 3);
+      bl.h += 0.4 * Math.sin(T * 0.7 + bl.seed) * dt;
+      const sp = bl.sp * sm * (bl.heavy ? 0.7 : 1);
+      let vx = Math.cos(bl.h) * sp, vy = Math.sin(bl.h) * sp;
+      const cur = current(bl.x, bl.y); vx += cur[0]; vy += cur[1];
+      let leaning = false;
+      if (lean > 0 && P.safe <= 0 && bl.b > 1.1 * P.r) {
+        const dx = P.x - bl.x, dy = P.y - bl.y, d = Math.hypot(dx, dy);
+        if (d < 150 && d > 0.01) {
+          leaning = true;
+          bl.lx += dx / d * lean * dt; bl.ly += dy / d * lean * dt;
+          const m = Math.hypot(bl.lx, bl.ly); if (m > 50) { bl.lx *= 50 / m; bl.ly *= 50 / m; }
+        }
+      }
+      if (!leaning) { const k = Math.pow(0.4, dt); bl.lx *= k; bl.ly *= k; }
+      vx += bl.lx; vy += bl.ly;
+      const cd = combDrag(bl.x, bl.y, bl.b);
+      if (cd) { vx += cd[0]; vy += cd[1]; bl.st = Math.min(1, bl.st + dt * 5); bl.sd = Math.atan2(cd[1], cd[0]); }
+      else bl.st = Math.max(0, bl.st - dt);
+      bl.vx = vx; bl.vy = vy;
+      bl.x += vx * dt; bl.y += vy * dt;
+      if (bl.age < 2) {
+        const hx = Math.cos(bl.h), hy = Math.sin(bl.h);
+        if ((bl.x - bl.b < RIM && bl.x + bl.b > RIM && hx < 0) || (bl.x + bl.b > BW - RIM && bl.x - bl.b < BW - RIM && hx > 0)) bl.h = Math.PI - bl.h;
+        if ((bl.y - bl.b < RIM && bl.y + bl.b > RIM && hy < 0) || (bl.y + bl.b > BH - RIM && bl.y - bl.b < BH - RIM && hy > 0)) bl.h = -bl.h;
+      }
+      const out = bl.x + bl.b < RIM - 2 || bl.x - bl.b > BW - RIM + 2 || bl.y + bl.b < RIM - 2 || bl.y - bl.b > BH - RIM + 2;
+      if ((bl.age > 2 && out) || bl.x < -300 || bl.x > BW + 300 || bl.y < -300 || bl.y > BH + 300) blooms.splice(i, 1);
+    }
+    // soft repulsion, blooms never merge
+    for (let i = 0; i < blooms.length; i++) {
+      const a = blooms[i];
+      for (let j = i + 1; j < blooms.length; j++) {
+        const b = blooms[j];
+        const dx = b.x - a.x, dy = b.y - a.y, rr = a.b + b.b;
+        if (Math.abs(dx) > rr || Math.abs(dy) > rr) continue;
+        const d = Math.hypot(dx, dy);
+        if (d < rr) {
+          const ov = rr - d, nx = d > 0.01 ? dx / d : 1, ny = d > 0.01 ? dy / d : 0;
+          const push = Math.min(ov, 40 * ov * dt) * 0.5;
+          a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
+        }
+      }
+    }
+  }
+
+  // ---------- comb ----------
+  const COMB_DIRS = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  function startComb(d, ret, warn) {
+    const [Mx, My] = COMB_DIRS[d % 4], Nx = -My, Ny = Mx;
+    const corners = [[0, 0], [BW, 0], [0, BH], [BW, BH]];
+    const as = corners.map(([x, y]) => x * Mx + y * My), ps = corners.map(([x, y]) => x * Nx + y * Ny);
+    const amin = Math.min(...as), amax = Math.max(...as), pmin = Math.min(...ps), pmax = Math.max(...ps);
+    const a0 = amin - 24, a1 = amax + 30;
+    comb = { d: d % 4, Mx, My, Nx, Ny, amin, amax, pmin, pmax, a0, a1, pos: a0, speed: (a1 - a0) / 2.6, ph: pmin + U(10, 26),
+      phase: 'warn', warn: warn || 1.4, t: 0, tickT: 0, bgT: 0, ret: !!ret };
+  }
+  function combDrag(x, y, rad) {
+    if (!comb || comb.phase !== 'sweep') return null;
+    const a = x * comb.Mx + y * comb.My - comb.pos;
+    if (a < -rad * 0.4 || a > 26 + rad * 0.5) return null;
+    let s = (x * comb.Nx + y * comb.Ny - comb.ph) % 36; if (s < 0) s += 36;
+    const f = Math.min(s, 36 - s) < 10 ? 1 : 0.8;
+    return [comb.Mx * comb.speed * f, comb.My * comb.speed * f];
+  }
+  function updateComb(dt) {
+    if (!comb) {
+      if (G.mode !== 'play') return;
+      const n = Math.max(1, G.n);
+      if (n >= 3 || G.t >= 60) {
+        const every = D.combEvery(n);
+        if (!G.combOn) { G.combOn = true; G.combT = every * 0.4; }
+        G.combT += dt;
+        if (G.combT >= every) { G.combT = 0; startComb(G.combDir++, false); }
+      }
+      return;
+    }
+    comb.t += dt;
+    if (comb.phase === 'warn') {
+      comb.tickT -= dt;
+      if (comb.tickT <= 0) { comb.tickT = 0.35; sfx.tick(); }
+      if (comb.t >= comb.warn) {
+        comb.phase = 'sweep'; comb.t = 0;
+        for (const pl of polys) pl.f = new Uint8Array(pl.p.length >> 1);
+        sfx.sweep();
+      }
+    } else {
+      comb.pos = comb.a0 + (comb.a1 - comb.a0) * Math.min(1, comb.t / 2.6);
+      comb.bgT += dt;
+      if (comb.bgT >= 0.2) { comb.bgT = 0; combVerts(comb.Mx, comb.My, 36, comb.ph, 26, 12, comb.pos - 14); bgDirty = true; }
+      if (comb.t >= 2.6) {
+        combVerts(comb.Mx, comb.My, 36, comb.ph, 26, 12, Infinity);
+        for (const pl of polys) delete pl.f;
+        subdivide(); bgDirty = true;
+        const wasRet = comb.ret, d = comb.d;
+        comb = null;
+        if (!wasRet && G.n >= 9 && G.mode === 'play') startComb((d + 2) % 4, true, 1.2);
+      }
+    }
+  }
+
+  // ---------- sheets ----------
+  function newSheet() {
+    G.n++;
+    const n = G.n;
+    let mn, mx;
+    if (n <= 8) { mn = WINDOWS[n - 1][0]; mx = WINDOWS[n - 1][1]; }
+    else { const opts = [22, 30, 38, 46].filter((v) => v !== G.lastMin); mn = opts[(Math.random() * opts.length) | 0]; mx = mn + Math.max(8, 18 - n); }
+    G.lastMin = mn;
+    const w = mx - mn;
+    if (P.r > mx) { mn = Math.min(P.r + 4, CAP_R - 2); mx = mn + w; }
+    const L = (16 + 0.45 * mn) * Math.max(0.65, 1 - 0.035 * (n - 1));
+    const side = 2 * mx + 28, margin = clamp(mx + 2, 44, 120);
+    let bx = BW / 2, by = BH / 2, bd = -1;
+    for (let i = 0; i < 40; i++) {
+      const x = U(margin, BW - margin), y = U(margin, BH - margin), d = Math.hypot(x - P.x, y - P.y);
+      if (d >= 120) { bx = x; by = y; bd = d; break; }
+      if (d > bd) { bx = x; by = y; bd = d; }
+    }
+    const jag = []; for (let i = 0; i < 160; i++) jag.push(U(-1.5, 1.5));
+    sheet = { x: bx, y: by, mn, mx, L, life: L, side, rph: U(0, TAU), age: 0, hs: 0, hb: 0, jag, n };
+    P.inSheet = Math.hypot(P.x - bx, P.y - by) < mx;
+    sfx.paper();
+  }
+  function updateSheet(dt) {
+    const sh = sheet;
+    sh.age += dt; sh.hs = Math.max(0, sh.hs - dt); sh.hb = Math.max(0, sh.hb - dt);
+    const sweeping = comb && comb.phase === 'sweep';
+    const postPrint = P.safe > 0 && P.safeKind === 'print';
+    if (!sweeping && !postPrint) sh.life -= dt;
+    if (sh.life <= 0) { spoil(); return; }
+    if (!P.alive) return;
+    const d = Math.hypot(P.x - sh.x, P.y - sh.y);
+    if (P.r >= sh.mn && P.r <= sh.mx && d <= 0.4 * sh.mx) { doPrint(); return; }
+    const inside = d < sh.mx;
+    if (inside && !P.inSheet) {
+      if (P.r < sh.mn) { sh.hs = 0.6; P.ghost = 0.6; P.ghostR = sh.mn; sfx.small(); }
+      else if (P.r > sh.mx) {
+        sh.hb = 0.6; sfx.big();
+        if (G.tooBig < 2) { G.tooBig++; pops.push({ x: clamp(sh.x + sh.mx + 30, 40, BW - 40), y: sh.y - sh.mx * 0.5, text: 'too big', t: 0, dur: 1.4, size: 17 }); }
+      }
+    }
+    P.inSheet = inside;
+  }
+  function spoil() {
+    const sh = sheet; sheet = null;
+    const ex = sh.x < BW / 2 ? -1 : 1;
+    spoiled.push({ sh, t: 0, vx: ex * U(140, 200), vy: U(-60, 20), spin: ex * U(2, 4) });
+    G.nextSheet = 0.8; G.inRow = 0;
+    G.lives = Math.max(0, G.lives - 1);
+    G.crumple[G.lives] = 0;
+    G.shake = Math.max(G.shake, 3);
+    sfx.crumple(); buzz('medium');
+    if (G.lives <= 0) { P.alive = false; P.sinkT = 0; endRun('spoil'); }
+  }
+  function doPrint() {
+    const sh = sheet;
+    const bands = P.bands.length, w = sh.mx - sh.mn;
+    const snug = P.r >= sh.mn + 0.3 * w && P.r <= sh.mn + 0.7 * w;
+    const streak = Math.min(5, 1 + G.inRow);
+    const pts = 10 * bands * (snug ? 2 : 1) * streak;
+    G.score += pts; G.inRow++; G.printed++; G.mostBands = Math.max(G.mostBands, bands);
+    if (G.inRow % 5 === 0 && G.lives < 3) { G.crumple[G.lives] = -1; G.lives++; G.lifePop = 1; }
+    if (streak > 1) G.streakPop = 1;
+    const pr = { rings: inkRings(P.bands, 1), core: 8, dir: P.dir, tk: clamp(P.mv / 200, 0.08, 0.22), side: sh.side, mn: sh.mn, mx: sh.mx,
+      tilt: U(-0.12, 0.12), ph: U(0, TAU), bands, pts };
+    flyer = { sh, pr, t: 0 };
+    sheet = null; G.nextSheet = 0.8;
+    pops.push({ x: clamp(sh.x, 110, BW - 110), y: sh.y - Math.min(sh.side * 0.5, 70), text: bands + ' band' + (bands === 1 ? '' : 's') + (snug ? ', snug' : '') + ', x' + streak + ' = ' + fmt(pts), t: 0, dur: 1.9, size: 18 });
+    // back to a bare bead, with a sprinkle of food
+    P.bands = []; recalcR(); P.vr = 0; P.hide = 0.15; P.safe = 1.6; P.safeKind = 'print'; P.inSheet = true; P.jig = 0.6;
+    for (let k = 0; k < 6; k++) {
+      const a = k / 6 * TAU + U(-0.35, 0.35), d = U(40, 90);
+      const x = clamp(P.x + Math.cos(a) * d, RIM + 8, BW - RIM - 8), y = clamp(P.y + Math.sin(a) * d, RIM + 8, BH - RIM - 8);
+      const bl = makeBloom(x, y, U(0, TAU), U(3.5, 6), false, pickColour()); bl.age = 2.5; bl.born = 0;
+      blooms.push(bl);
+    }
+    for (let k = 0; k < 10; k++) { const a = U(0, TAU), s = U(30, 90); fx.push({ x: sh.x, y: sh.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: U(1, 2.2), col: C.paper, t: 0, dur: U(0.4, 0.7) }); }
+    sfx.print(streak); buzz('light');
+  }
+
+  // ---------- player vs blooms ----------
+  function soak(bl) {
+    G.score += 1;
+    const nb = addArea(bl.c, bl.b * bl.b);
+    soaks.push({ x: bl.x, y: bl.y, b: bl.b, c: bl.c, t: 0 });
+    P.jig = Math.min(1, P.jig + 0.7);
+    rings.push({ follow: true, r0: P.r, t: 0, dur: 0.4 });
+    const a = Math.atan2(bl.y - P.y, bl.x - P.x);
+    for (let k = 0; k < 3; k++) { const aa = a + U(-0.8, 0.8), s = U(30, 70); fx.push({ x: P.x + Math.cos(a) * P.r, y: P.y + Math.sin(a) * P.r, vx: Math.cos(aa) * s, vy: Math.sin(aa) * s, r: U(0.8, 1.8), col: INKS[bl.c].f, t: 0, dur: U(0.3, 0.5) }); }
+    sfx.plip(bl.b, nb);
+  }
+  function steal(bl, dx, dy, d) {
+    const inner = (() => { let a = CORE_A; for (let i = 0; i < P.bands.length - 1; i++) a += P.bands[i].a; return Math.sqrt(a); })();
+    const r1 = P.r;
+    const band = P.bands.pop(); recalcR();
+    bl.b = Math.min(95, Math.sqrt(bl.b * bl.b + band.a));
+    const nx = d > 0.01 ? -dx / d : 0, ny = d > 0.01 ? -dy / d : 1;
+    P.kx = nx * 300; P.ky = ny * 300; P.vx *= 0.3; P.vy *= 0.3;
+    P.safe = 1.0; P.safeKind = 'hit'; P.jig = 1;
+    peels.push({ x: P.x, y: P.y, r0: inner, r1, c: band.c, ang: Math.atan2(dy, dx), tgt: bl, t: 0 });
+    G.shake = Math.max(G.shake, 4);
+    sfx.steal(); buzz('medium');
+  }
+  function interact() {
+    const p = P;
+    for (let i = blooms.length - 1; i >= 0; i--) {
+      const bl = blooms[i];
+      if (bl.born < 0.6) continue;
+      const dx = bl.x - p.x, dy = bl.y - p.y;
+      if (Math.abs(dx) > p.r + bl.b + 2 || Math.abs(dy) > p.r + bl.b + 2) continue;
+      const d = Math.hypot(dx, dy);
+      if (bl.b < 0.9 * p.r) { if (d < p.r) { blooms.splice(i, 1); soak(bl); } }
+      else if (bl.b <= 1.1 * p.r) {
+        const ov = p.r + bl.b - d;
+        if (ov > 0) {
+          const nx = d > 0.01 ? dx / d : 1, ny = d > 0.01 ? dy / d : 0;
+          p.x -= nx * ov * 0.5; p.y -= ny * ov * 0.5; bl.x += nx * ov * 0.5; bl.y += ny * ov * 0.5;
+          p.jig = Math.max(p.jig, 0.35);
+        }
+      } else if (p.safe <= 0 && d < p.r + bl.b - 2) {
+        if (p.bands.length) steal(bl, dx, dy, d);
+        else { sink(); return; }
+      }
+    }
+  }
+  function sink() {
+    P.alive = false; P.sinkT = 0;
+    G.shake = Math.max(G.shake, 7);
+    sfx.sink(); buzz('heavy');
+    endRun('sink');
+  }
+  function endRun(why) {
+    G.mode = 'over'; G.overT = 0; G.overWhy = why; drag.on = false;
+    G.newBest = false;
+    if (!demo && G.score > G.best) { G.best = G.score; kit.saveBest(G.score); G.newBest = true; }
+  }
+
+  // ---------- player update ----------
+  function processInput(dt) {
+    if (G.mode !== 'play' || !P.alive || dt <= 0) return;
+    const cap = capSpeed();
+    if (demo) {
+      const s = demoSteer();
+      const k = Math.min(1, dt * 9);
+      P.vx += (s[0] * cap - P.vx) * k; P.vy += (s[1] * cap - P.vy) * k;
+      return;
+    }
+    if (drag.on) {
+      let tx = drag.dx * 1.4 / dt, ty = drag.dy * 1.4 / dt;
+      drag.dx = drag.dy = 0;
+      const m = Math.hypot(tx, ty); if (m > cap) { tx *= cap / m; ty *= cap / m; }
+      const k = Math.min(1, dt * 35);
+      P.vx += (tx - P.vx) * k; P.vy += (ty - P.vy) * k;
+    } else {
+      const k = Math.pow(0.9, dt * 60); P.vx *= k; P.vy *= k;
+    }
+  }
+  function updatePlayer(dt) {
+    const p = P;
+    p.safe = Math.max(0, p.safe - dt); p.ghost = Math.max(0, p.ghost - dt); p.hide = Math.max(0, p.hide - dt);
+    const cd = combDrag(p.x, p.y, p.r);
+    const inS = cd ? 0.5 : 1; p.dragged = !!cd;
+    const cur = current(p.x, p.y);
+    let vx = p.vx * inS + cur[0] + p.kx, vy = p.vy * inS + cur[1] + p.ky;
+    if (cd) { vx += cd[0]; vy += cd[1]; p.st = Math.min(1, p.st + dt * 5); p.sd = Math.atan2(cd[1], cd[0]); } else p.st = Math.max(0, p.st - dt);
+    const kk = Math.pow(0.9, dt * 60); p.kx *= kk; p.ky *= kk;
+    p.x += vx * dt; p.y += vy * dt;
+    const sp = Math.hypot(p.vx, p.vy);
+    p.mv = lerp(p.mv, sp, Math.min(1, dt * 6));
+    if (sp > 25) p.dir = Math.atan2(p.vy, p.vx);
+    if (p.x - p.r < RIM) { p.x = RIM + p.r; if (p.vx < 0) p.vx = -p.vx * 0.4; if (p.kx < 0) p.kx = -p.kx * 0.4; }
+    if (p.x + p.r > BW - RIM) { p.x = BW - RIM - p.r; if (p.vx > 0) p.vx = -p.vx * 0.4; if (p.kx > 0) p.kx = -p.kx * 0.4; }
+    if (p.y - p.r < RIM) { p.y = RIM + p.r; if (p.vy < 0) p.vy = -p.vy * 0.4; if (p.ky < 0) p.ky = -p.ky * 0.4; }
+    if (p.y + p.r > BH - RIM) { p.y = BH - RIM - p.r; if (p.vy > 0) p.vy = -p.vy * 0.4; if (p.ky > 0) p.ky = -p.ky * 0.4; }
+  }
+  function updateLooks(dt) {
+    if (P) {
+      if (P.hide <= 0) P.vr += (P.r - P.vr) * Math.min(1, dt * 11);
+      P.jig = Math.max(0, P.jig - dt * 2.2);
+      if (!P.alive && P.sinkT >= 0) P.sinkT += dt;
+    }
+    G.shake = Math.max(0, G.shake - dt * 18);
+    G.lifePop = Math.max(0, G.lifePop - dt * 1.5); G.streakPop = Math.max(0, G.streakPop - dt * 1.5);
+    for (let i = 0; i < 3; i++) if (G.crumple[i] >= 0) G.crumple[i] += dt;
+    for (let i = soaks.length - 1; i >= 0; i--) { soaks[i].t += dt; if (soaks[i].t > 0.22) soaks.splice(i, 1); }
+    for (let i = peels.length - 1; i >= 0; i--) { peels[i].t += dt; if (peels[i].t > 0.3) peels.splice(i, 1); }
+    for (let i = rings.length - 1; i >= 0; i--) { rings[i].t += dt; if (rings[i].t > rings[i].dur) rings.splice(i, 1); }
+    for (let i = fx.length - 1; i >= 0; i--) { const f = fx[i]; f.t += dt; f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= 0.94; f.vy *= 0.94; if (f.t > f.dur) fx.splice(i, 1); }
+    for (let i = pops.length - 1; i >= 0; i--) { pops[i].t += dt; if (pops[i].t > pops[i].dur) pops.splice(i, 1); }
+    for (let i = spoiled.length - 1; i >= 0; i--) { const s = spoiled[i]; s.t += dt; if (s.t > 0.9) spoiled.splice(i, 1); }
+    for (const c of line) { c.sw += dt; c.x += (c.tx - c.x) * Math.min(1, dt * 7); }
+    for (let i = drops.length - 1; i >= 0; i--) { const c = drops[i]; c.t += dt; c.vy += 500 * dt; c.y += c.vy * dt; c.x -= 20 * dt; c.rot -= dt * 2; if (c.t > 1) drops.splice(i, 1); }
+    if (flyer) {
+      flyer.t += dt;
+      if (flyer.t >= 0.9) {
+        const card = { pr: flyer.pr, x: SLOTS[3], tx: SLOTS[3], sw: 0 };
+        line.push(card);
+        if (line.length > 4) { const old = line.shift(); drops.push({ pr: old.pr, x: old.x, y: lineY(old.x) + 1, vy: -40, rot: old.pr.tilt, t: 0 }); }
+        line.forEach((c, i) => { c.tx = SLOTS[4 - line.length + i]; if (c !== card) c.sw = Math.min(c.sw, 0.7); });
+        flyer = null;
+        sfx.tick();
+      }
+    }
+  }
+  function updatePlay(dt) {
+    G.t += dt;
+    updatePlayer(dt);
+    if (P.alive) interact();
+    if (G.mode !== 'play') return;
+    if (!sheet) { G.nextSheet -= dt; if (G.nextSheet <= 0) newSheet(); }
+    else updateSheet(dt);
+  }
+  function step(dt) {
+    T += dt;
+    if (G.mode === 'play') updatePlay(dt);
+    else if (G.mode === 'over') G.overT += dt;
+    updateComb(dt);
+    updateBlooms(dt);
+    updateLooks(dt);
+  }
+
+  // ---------- demo autopilot ----------
+  function demoSteer() {
+    const p = P, r = p.r;
+    let sx = 0, sy = 0;
+    const sh = sheet;
+    let mode = 'food', capR = 30;
+    if (sh) {
+      const w = sh.mx - sh.mn;
+      if (r > sh.mx) mode = 'shy';
+      else if (r < sh.mn + 0.45 * w) { mode = 'food'; capR = sh.mn + 0.68 * w; }
+      else { mode = 'sheet'; capR = sh.mn + 0.7 * w; }
+    }
+    const bigs = blooms.filter((b) => b.b > 1.1 * r);
+    // away from every bigger bloom (weighted 1 / distance^2)
+    const caution = (p.bands.length ? 1 : 1.8) * (p.safe > 0.35 ? 0.35 : 1);
+    for (const b of bigs) {
+      const fx = b.x + b.vx * 0.35, fy = b.y + b.vy * 0.35;
+      const dx = p.x - fx, dy = p.y - fy, d = Math.hypot(dx, dy) || 0.01;
+      const reach = r + b.b + 50;
+      if (d < reach) { const gap = Math.max(2, d - r - b.b); const w = caution * 260 / (gap * gap); sx += dx / d * w; sy += dy / d * w; }
+    }
+    // never soak a bloom that would overgrow the sheet
+    if (sh && r <= sh.mx) {
+      for (const b of blooms) {
+        if (b.b >= 0.9 * r || Math.sqrt(r * r + b.b * b.b) <= sh.mx) continue;
+        const dx = p.x - b.x, dy = p.y - b.y, dd = Math.hypot(dx, dy) || 0.01, gap = Math.max(2, dd - r);
+        if (gap < 50) { const w = 220 / (gap * gap); sx += dx / dd * w; sy += dy / dd * w; }
+      }
+    }
+    // goal
+    let gx = null, gy = null, gw = 1;
+    if (mode === 'food') {
+      const outerC = p.bands.length ? p.bands[p.bands.length - 1].c : -1;
+      let best = null, bs = 1e9;
+      for (const b of blooms) {
+        if (b.b >= 0.9 * r || b.born < 0.6) continue;
+        if (b.x < RIM + 4 || b.x > BW - RIM - 4 || b.y < RIM + 4 || b.y > BH - RIM - 4) continue;
+        if (Math.sqrt(r * r + b.b * b.b) > capR) continue;
+        let danger = false;
+        for (const g of bigs) if (Math.hypot(g.x - b.x, g.y - b.y) - g.b < 40) { danger = true; break; }
+        if (danger) continue;
+        const d = Math.hypot(b.x - p.x, b.y - p.y) * (b.c === outerC ? 2.2 : 1);
+        if (d < bs) { bs = d; best = b; }
+      }
+      if (best) { gx = best.x + best.vx * 0.15; gy = best.y + best.vy * 0.15; }
+      else { gx = BW / 2; gy = BH / 2; gw = 0.3; }
+    } else if (mode === 'sheet') {
+      gx = sh.x; gy = sh.y;
+      const d = Math.hypot(gx - p.x, gy - p.y); gw = clamp(d / 25, 0.35, 1);
+    } else {
+      for (const b of blooms) {
+        if (b.b >= 0.9 * r) continue;
+        const dx = p.x - b.x, dy = p.y - b.y, dd = Math.hypot(dx, dy) || 0.01, gap = Math.max(2, dd - r);
+        if (gap < 50) { const w = 90 / (gap * gap); sx += dx / dd * w; sy += dy / dd * w; }
+      }
+      gx = BW / 2 + Math.sin(T * 0.4) * 80; gy = BH / 2 + Math.cos(T * 0.3) * 120; gw = 0.3;
+    }
+    if (gx !== null) { const dx = gx - p.x, dy = gy - p.y, d = Math.hypot(dx, dy) || 0.01; sx += dx / d * gw; sy += dy / d * gw; }
+    // the rim
+    const m = mode === 'sheet' ? 0 : r + 22;
+    if (m > 0 && p.x < RIM + m) sx += (RIM + m - p.x) / m * 0.8;
+    if (m > 0 && p.x > BW - RIM - m) sx -= (p.x - (BW - RIM - m)) / m * 0.8;
+    if (m > 0 && p.y < RIM + m) sy += (RIM + m - p.y) / m * 0.8;
+    if (m > 0 && p.y > BH - RIM - m) sy -= (p.y - (BH - RIM - m)) / m * 0.8;
+    // the comb: sit between the tines, slip back through the bar
+    if (comb) {
+      let s = (p.x * comb.Nx + p.y * comb.Ny - comb.ph) % 36; if (s < 0) s += 36;
+      const off = 18 - s;
+      const k = clamp(Math.abs(off) / 8, 0, 1) * Math.sign(off) * 0.9;
+      sx += comb.Nx * k; sy += comb.Ny * k;
+      if (comb.phase === 'sweep') {
+        const a = p.x * comb.Mx + p.y * comb.My - comb.pos;
+        if (a > -p.r && a < 70) { sx -= comb.Mx * 1.2; sy -= comb.My * 1.2; }
+      }
+    }
+    const mag = Math.hypot(sx, sy);
+    if (mag > 1) { sx /= mag; sy /= mag; }
+    return [sx, sy];
+  }
+  function warmup() {
+    // fast-forward real autopilot play so a demo shows a run in full swing
+    silent = true;
+    const t0 = performance.now();
+    let steps = 0;
+    while (steps < 60 * 260 && performance.now() - t0 < 2500) {
+      processInput(1 / 60); step(1 / 60); steps++;
+      if (G.mode === 'over') { startRunCore(); continue; }
+      if (steps > 60 * 40 && line.length >= 3 && P.bands.length >= 5 && sheet && !comb && !flyer && P.safe <= 0) break;
+    }
+    fx = []; rings = []; pops = []; soaks = []; peels = [];
+    silent = false; bgDirty = true;
+  }
+
+  // ---------- run control ----------
+  function startRunCore() {
+    Object.assign(G, { mode: 'play', score: 0, t: 0, n: 0, lives: 3, inRow: 0, printed: 0, mostBands: 0, tooBig: 0, nextSheet: 0.8,
+      combT: 0, combOn: false, combDir: 0, lastMin: 0, overT: 0, newBest: false, spawnT: 0, shake: 0, crumple: [-1, -1, -1], lifePop: 0, streakPop: 0 });
+    comb = null; sheet = null; flyer = null;
+    soaks = []; fx = []; rings = []; pops = []; line = []; drops = []; spoiled = []; peels = [];
+    P = newPlayer(BW / 2, BH * 0.62, true);
+    marbleNew();
+    populate();
+  }
+  function startRun() { startRunCore(); if (demo) warmup(); }
+  function pause() { if (G.mode === 'play') { G.mode = 'paused'; drag.on = false; } }
+
+  // ---------- input ----------
+  function toUnits(e) { return [(e.clientX - OX) / S, (e.clientY - OY) / S]; }
+  cv.addEventListener('pointerdown', (e) => {
+    unlockAudio();
+    const [ux, uy] = toUnits(e);
+    if (G.mode === 'title') { startRun(); beginDrag(e); return; }
+    if (G.mode === 'paused') { G.mode = 'play'; return; }
+    if (G.mode === 'over') { if (G.overT > 0.45) { startRun(); beginDrag(e); } return; }
+    if (G.mode === 'play') {
+      if (uy < -26 && ux > 54 && ux < 104) { pause(); return; }
+      beginDrag(e);
+    }
+  });
+  function beginDrag(e) { drag.on = true; drag.id = e.pointerId; drag.lx = e.clientX; drag.ly = e.clientY; drag.dx = drag.dy = 0; }
+  window.addEventListener('pointermove', (e) => {
+    if (!drag.on || e.pointerId !== drag.id) return;
+    drag.dx += (e.clientX - drag.lx) / S; drag.dy += (e.clientY - drag.ly) / S;
+    drag.lx = e.clientX; drag.ly = e.clientY;
+  });
+  const endDrag = (e) => { if (drag.on && e.pointerId === drag.id) drag.on = false; };
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', endDrag);
+  kit.onPause(() => pause());
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'p' || e.key === 'Escape') { if (G.mode === 'play') pause(); else if (G.mode === 'paused') G.mode = 'play'; }
+  });
+
+  // ---------- drawing helpers ----------
+  function blobPath(x, y, R, ph, td, tk, wob) {
+    const N = R > 30 ? 44 : R > 10 ? 30 : 18;
+    const wa = wob === undefined ? 0.025 : wob;
+    ctx.beginPath();
+    for (let k = 0; k <= N; k++) {
+      const a = k / N * TAU;
+      let rr = R * (1 + wa * (0.5 * Math.sin(3 * a + ph) + 0.3 * Math.sin(5 * a - ph * 1.3)));
+      if (tk) { const c = Math.cos(a - td); if (c > 0) { const c2 = c * c; rr *= 1 + tk * c2 * c2; } }
+      const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+      if (k) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+    }
+    ctx.closePath();
+  }
+  function drawStone(x, y, rs, coreR, ph, td, tk, fade) {
+    for (let i = 0; i < rs.length; i++) {
+      const b = rs[i], ink = INKS[b.c];
+      let rad = b.rad, al = 1;
+      if (fade) { const f = fade(i); al = 1 - f; rad *= 1 + 0.18 * f; if (al <= 0.01) continue; }
+      ctx.globalAlpha = al;
+      ctx.fillStyle = ink.f; blobPath(x, y, rad, ph, td, tk); ctx.fill();
+      if (rad > 3) { ctx.strokeStyle = ink.i; ctx.lineWidth = Math.min(1.3, rad * 0.08); blobPath(x, y, rad - 0.7, ph, td, tk); ctx.stroke(); }
+    }
+    let al = 1, cr = coreR;
+    if (fade) { const f = fade(rs.length); al = 1 - f; cr *= 1 + 0.18 * f; }
+    if (al > 0.01) { ctx.globalAlpha = al; ctx.fillStyle = C.cream; blobPath(x, y, cr, ph, td, tk); ctx.fill(); }
+    ctx.globalAlpha = 1;
+  }
+  function drawBloom(bl) {
+    const ink = INKS[bl.c];
+    const alive = G.mode === 'play' && P && P.alive;
+    const edible = alive && bl.b < 0.9 * P.r, bigger = alive && bl.b > 1.1 * P.r;
+    let R = bl.b * easeOut(bl.born);
+    if (R < 0.5) return;
+    if (edible) R *= 1 + 0.03 * Math.sin(T * TAU * 1.2 + bl.seed);
+    const ph = T * 0.45 + bl.seed, tk = bl.st * 0.55, td = bl.sd;
+    ctx.fillStyle = rgba(C.shadow, 0.2); blobPath(bl.x + 3, bl.y + 3.5, R * 1.07, ph, td, tk); ctx.fill();
+    ctx.fillStyle = rgba(C.shadow, 0.3); blobPath(bl.x + 3, bl.y + 3, R, ph, td, tk); ctx.fill();
+    ctx.fillStyle = ink.f; blobPath(bl.x, bl.y, R, ph, td, tk); ctx.fill();
+    if (R > 3) { ctx.strokeStyle = ink.i; ctx.lineWidth = Math.max(0.8, R * 0.1); blobPath(bl.x, bl.y, R * 0.62, ph + 1.7, td, tk); ctx.stroke(); }
+    ctx.strokeStyle = ink.m; ctx.lineWidth = 1.5; blobPath(bl.x, bl.y, Math.max(0.5, R - 0.9), ph, td, tk); ctx.stroke();
+    if (bigger) {
+      ctx.save();
+      ctx.setLineDash([4, 5]); ctx.lineDashOffset = -(T * 5 + bl.dash);
+      ctx.strokeStyle = rgba(C.cream, 0.7); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(bl.x, bl.y, R + 3 + bl.st * R * 0.2, 0, TAU); ctx.stroke();
+      ctx.restore();
+    }
+  }
+  function drawPlayer() {
+    const p = P;
+    if (!p || p.hide > 0) return;
+    const scale = p.vr / p.r;
+    const R = p.vr;
+    if (R < 0.4) return;
+    const rs = inkRings(p.bands, scale);
+    const ph = T * 0.6, td = p.st > 0.05 ? p.sd : p.dir, tk = Math.max(p.st * 0.45, clamp(p.mv / 300, 0, 1) * 0.07);
+    const j = p.jig * 0.07 * Math.sin(T * 26);
+    ctx.save(); ctx.translate(p.x, p.y); ctx.scale(1 + j, 1 - j);
+    let fade = null;
+    if (!p.alive && p.sinkT >= 0) { const k = p.sinkT / 1.2; const n = rs.length + 1; fade = (i) => clamp(k * (n + 1) - i, 0, 1); }
+    // shadow
+    const sa = fade ? Math.max(0, 1 - p.sinkT / 1.2) : 1;
+    if (sa > 0) { ctx.fillStyle = rgba(C.shadow, 0.35 * sa); blobPath(3, 3.5, R * 1.04, ph, td, tk); ctx.fill(); }
+    // halo + meniscus
+    if (!fade) {
+      ctx.strokeStyle = rgba(C.cream, 0.2); ctx.lineWidth = 6; blobPath(0, 0, R + 3, ph, td, tk); ctx.stroke();
+    }
+    drawStone(0, 0, rs, 8 * scale, ph, td, tk, fade);
+    if (!fade) {
+      const blink = p.safe > 0 && p.safeKind === 'hit' ? (Math.sin(T * 32) > 0 ? 1 : 0.15) : p.safe > 0 ? 0.6 + 0.4 * Math.sin(T * 14) : 1;
+      ctx.strokeStyle = rgba(C.cream, blink); ctx.lineWidth = 2; blobPath(0, 0, R - 1, ph, td, tk); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = Math.max(1.2, R * 0.1); ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(0, 0, R * 0.7, Math.PI * 1.12, Math.PI * 1.38); ctx.stroke(); ctx.lineCap = 'butt';
+    }
+    ctx.restore();
+    if (p.ghost > 0 && p.alive) {
+      ctx.save(); ctx.globalAlpha = p.ghost / 0.6 * 0.6; ctx.setLineDash([3, 4]); ctx.strokeStyle = C.cream; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.ghostR, 0, TAU); ctx.stroke(); ctx.restore();
+    }
+  }
+  function drawSoaks() {
+    for (const s of soaks) {
+      const k = s.t / 0.22, ink = INKS[s.c];
+      const a = Math.atan2(P.y - s.y, P.x - s.x);
+      const tx = P.x - Math.cos(a) * P.vr * 0.85, ty = P.y - Math.sin(a) * P.vr * 0.85;
+      const e = k * k;
+      const x = lerp(s.x, tx, e), y = lerp(s.y, ty, e);
+      const R = s.b * (1 - 0.6 * k);
+      ctx.globalAlpha = 1 - 0.5 * k;
+      ctx.fillStyle = ink.f; blobPath(x, y, R, T, a, 0.3 + 0.3 * k); ctx.fill();
+      ctx.strokeStyle = ink.m; ctx.lineWidth = 1.2; blobPath(x, y, Math.max(0.5, R - 0.8), T, a, 0.3 + 0.3 * k); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawPeels() {
+    for (const pe of peels) {
+      const k = pe.t / 0.3, e = easeInOut(k);
+      const tx = pe.tgt.x, ty = pe.tgt.y;
+      const cx = lerp(pe.x, tx, e), cy = lerp(pe.y, ty, e);
+      const span = Math.PI * (1.1 - 0.7 * k), r1 = pe.r1 * (1 - 0.4 * k), r0 = lerp(pe.r0, r1 * 0.7, k);
+      ctx.globalAlpha = 1 - 0.7 * k; ctx.fillStyle = INKS[pe.c].f;
+      ctx.beginPath(); ctx.arc(cx - Math.cos(pe.ang) * r0 * 0.6 * (1 - k), cy - Math.sin(pe.ang) * r0 * 0.6 * (1 - k), r1, pe.ang - span / 2, pe.ang + span / 2);
+      ctx.arc(cx - Math.cos(pe.ang) * r0 * 0.6 * (1 - k), cy - Math.sin(pe.ang) * r0 * 0.6 * (1 - k), Math.max(1, r0), pe.ang + span / 2, pe.ang - span / 2, true);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawFx() {
+    for (const r of rings) {
+      const k = r.t / r.dur, x = r.follow ? P.x : r.x, y = r.follow ? P.y : r.y;
+      ctx.strokeStyle = rgba(C.cream, 0.55 * (1 - k)); ctx.lineWidth = 1.5 * (1 - k) + 0.4;
+      ctx.beginPath(); ctx.arc(x, y, (r.follow ? P.vr : r.r0) + 2 + 16 * easeOut(k), 0, TAU); ctx.stroke();
+    }
+    for (const f of fx) {
+      ctx.globalAlpha = 1 - f.t / f.dur; ctx.fillStyle = f.col;
+      ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  function deckle(side, jag, amt) {
+    const h = side / 2, seg = Math.max(4, Math.round(side / 7));
+    ctx.beginPath();
+    let q = 0;
+    const J = (i) => (jag ? jag[i % jag.length] : 0) * amt;
+    for (let s = 0; s < 4; s++) {
+      for (let i = 0; i < seg; i++) {
+        const t = i / seg; let x, y; const j = J(q++);
+        if (s === 0) { x = -h + side * t; y = -h + j; } else if (s === 1) { x = h + j; y = -h + side * t; }
+        else if (s === 2) { x = h - side * t; y = h + j; } else { x = -h + j; y = h - side * t; }
+        if (s === 0 && i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+    }
+    ctx.closePath();
+  }
+  function perimPoint(h, s) { // clockwise from top-left around a square of half-side h
+    const L = 2 * h;
+    if (s < L) return [-h + s, -h]; s -= L;
+    if (s < L) return [h, -h + s]; s -= L;
+    if (s < L) return [h - s, h]; s -= L;
+    return [-h, h - Math.min(s, L)];
+  }
+  function drawSheet(sh, o) {
+    // o: { scale, alpha (paper), pr (print art), pencil, life }
+    const side = sh.side, h = side / 2;
+    ctx.save();
+    ctx.translate(o.x, o.y); ctx.rotate(o.rot); ctx.scale(o.scale, o.scale);
+    // shadow
+    ctx.fillStyle = rgba(C.shadow, 0.3 * (o.shadow || 1)); ctx.save(); ctx.translate(3 + (o.lift || 0), 4 + (o.lift || 0)); deckle(side, sh.jag, 1); ctx.fill(); ctx.restore();
+    ctx.globalAlpha = o.alpha; ctx.fillStyle = C.paper; deckle(side, sh.jag, 1); ctx.fill();
+    // chain lines
+    ctx.save(); deckle(side, sh.jag, 1); ctx.clip();
+    ctx.strokeStyle = C.chain; ctx.lineWidth = 0.8; ctx.globalAlpha = o.alpha;
+    ctx.beginPath(); for (let x = -h + 7; x < h; x += 14) { ctx.moveTo(x, -h); ctx.lineTo(x, h); } ctx.stroke();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+    const pa = o.pencil;
+    if (pa > 0) {
+      ctx.strokeStyle = C.pencil;
+      // fit band hatching
+      ctx.save(); ctx.globalAlpha = 0.32 * pa;
+      ctx.beginPath(); ctx.arc(0, 0, sh.mx, 0, TAU); ctx.arc(0, 0, sh.mn, 0, TAU, true); ctx.clip();
+      ctx.lineWidth = 0.7; ctx.beginPath();
+      for (let k = -sh.mx * 2; k < sh.mx * 2; k += 4.5) { ctx.moveTo(k - sh.mx, -sh.mx); ctx.lineTo(k + sh.mx, sh.mx); }
+      ctx.stroke(); ctx.restore();
+      // circles (with hints)
+      const hs = sh.hs > 0 ? Math.sin((0.6 - sh.hs) / 0.6 * Math.PI * 3) : 0;
+      ctx.globalAlpha = 0.85 * pa; ctx.lineWidth = 1.1 + Math.abs(hs) * 1.6;
+      ctx.beginPath(); ctx.arc(0, 0, sh.mn, 0, TAU); ctx.stroke();
+      ctx.lineWidth = 1.1;
+      if (sh.hb > 0) { ctx.strokeStyle = C.rose; ctx.lineWidth = 1.1 + sh.hb * 3; }
+      ctx.beginPath(); ctx.arc(0, 0, sh.mx, 0, TAU); ctx.stroke();
+      ctx.strokeStyle = C.pencil; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-3, 0); ctx.lineTo(3, 0); ctx.moveTo(0, -3); ctx.lineTo(0, 3); ctx.stroke();
+      // the drying border, erasing itself clockwise
+      if (o.life !== undefined) {
+        const bh = h - 6, tot = 8 * bh, from = tot * (1 - clamp(o.life, 0, 1));
+        ctx.lineWidth = 1.3; ctx.globalAlpha = 0.8 * pa; ctx.beginPath();
+        let st = perimPoint(bh, from); ctx.moveTo(st[0], st[1]);
+        for (let c = 1; c <= 4; c++) { const cs = c * 2 * bh; if (cs > from) { const q = perimPoint(bh, Math.min(cs, tot - 0.001)); ctx.lineTo(q[0], q[1]); } }
+        const end = perimPoint(bh, tot - 0.001); ctx.lineTo(end[0], end[1]);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    if (o.pr && o.prA > 0) { ctx.globalAlpha = o.prA; drawPrintInk(o.pr, 1); ctx.globalAlpha = 1; }
+    // curl at one corner when the sheet is nearly dry
+    if (o.curl > 0) {
+      const c = o.curl * Math.min(32, side * 0.3);
+      ctx.fillStyle = rgba(C.shadow, 0.35);
+      ctx.beginPath(); ctx.moveTo(h, h - c); ctx.lineTo(h - c, h); ctx.lineTo(h - c * 0.8, h - c * 0.8); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = mix(C.paper, '#ffffff', 0.25);
+      ctx.beginPath(); ctx.moveTo(h, h - c); ctx.lineTo(h - c, h); ctx.lineTo(h - c * 0.95, h - c * 0.95); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = rgba(C.pencil, 0.4); ctx.lineWidth = 0.6; ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawPrintInk(pr, k) {
+    const rs = pr.rings.map((b) => ({ rad: b.rad * k, c: b.c }));
+    drawStone(0, 0, rs, pr.core * k, pr.ph, pr.dir, pr.tk);
+  }
+  function drawCard(pr, size) {
+    // paper square hanging from its top centre, print scaled into it
+    const k = size / pr.side;
+    ctx.fillStyle = rgba(C.shadow, 0.45); ctx.fillRect(-size / 2 + 1.5, 2, size, size);
+    ctx.fillStyle = C.paper; ctx.fillRect(-size / 2, 0, size, size);
+    ctx.save(); ctx.translate(0, size / 2);
+    ctx.strokeStyle = rgba(C.pencil, 0.25); ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.arc(0, 0, pr.mx * k, 0, TAU); ctx.stroke();
+    drawPrintInk(pr, k);
+    ctx.restore();
+  }
+  function drawPeg(x, y) {
+    ctx.fillStyle = C.peg; ctx.fillRect(x - 2.2, y - 4, 4.4, 10);
+    ctx.fillStyle = C.spring; ctx.fillRect(x - 2.6, y - 0.5, 5.2, 1.6);
+  }
+
+  function drawComb() {
+    if (!comb) return;
+    ctx.save();
+    ctx.transform(comb.Mx, comb.My, comb.Nx, comb.Ny, 0, 0);
+    const tines = []; for (let p = comb.ph - 36 * Math.ceil((comb.ph - comb.pmin) / 36); p <= comb.pmax; p += 36) tines.push(p);
+    if (comb.phase === 'warn') {
+      const k = clamp(comb.t / comb.warn, 0, 1), pulse = 0.6 + 0.4 * Math.sin(comb.t * TAU / 0.35);
+      const a0 = comb.amin + RIM + 2;
+      ctx.strokeStyle = rgba(C.shadow, 0.4 * pulse * (0.4 + 0.6 * k)); ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.beginPath(); for (const p of tines) { ctx.moveTo(a0, p); ctx.lineTo(a0 + 10 + 12 * k, p); } ctx.stroke();
+      ctx.fillStyle = rgba(C.shadow, 0.25 * k); ctx.fillRect(comb.amin, comb.pmin, RIM + 4, comb.pmax - comb.pmin);
+      ctx.lineCap = 'butt';
+    } else {
+      const pos = comb.pos;
+      // wakes behind each tine tip
+      for (const p of tines) {
+        const g = ctx.createLinearGradient(pos - 14, 0, pos - 80, 0);
+        g.addColorStop(0, rgba(C.cream, 0.35)); g.addColorStop(1, rgba(C.cream, 0));
+        ctx.strokeStyle = g; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(pos - 14, p); ctx.lineTo(pos - 80, p); ctx.stroke();
+      }
+      // tine shadows
+      ctx.strokeStyle = rgba(C.shadow, 0.4); ctx.lineWidth = 2.2;
+      ctx.beginPath(); for (const p of tines) { ctx.moveTo(pos - 2, p + 2.5); ctx.lineTo(pos + 24, p + 2.5); } ctx.stroke();
+      ctx.fillStyle = rgba(C.shadow, 0.4); ctx.fillRect(pos - 14, comb.pmin - 10, 14, comb.pmax - comb.pmin + 20);
+      // tines
+      ctx.strokeStyle = C.tine; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
+      ctx.beginPath(); for (const p of tines) { ctx.moveTo(pos - 3, p); ctx.lineTo(pos + 22, p); } ctx.stroke(); ctx.lineCap = 'butt';
+      // walnut bar
+      ctx.fillStyle = C.combBar; ctx.fillRect(pos - 17, comb.pmin - 10, 13, comb.pmax - comb.pmin + 20);
+      ctx.strokeStyle = C.combGrain; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(pos - 12, comb.pmin - 10); ctx.lineTo(pos - 12, comb.pmax + 10); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawRim() {
+    ctx.fillStyle = C.zinc;
+    ctx.beginPath(); ctx.rect(-1, -1, BW + 2, BH + 2); ctx.rect(RIM, RIM, BW - 2 * RIM, BH - 2 * RIM); ctx.fill('evenodd');
+    ctx.strokeStyle = C.zincIn; ctx.lineWidth = 1.5; ctx.strokeRect(RIM - 0.75, RIM - 0.75, BW - 2 * RIM + 1.5, BH - 2 * RIM + 1.5);
+    const sh = rgba(C.shadow, 0.45), cl = rgba(C.shadow, 0);
+    let g = ctx.createLinearGradient(0, RIM, 0, RIM + 10); g.addColorStop(0, sh); g.addColorStop(1, cl); ctx.fillStyle = g; ctx.fillRect(RIM, RIM, BW - 2 * RIM, 10);
+    g = ctx.createLinearGradient(RIM, 0, RIM + 8, 0); g.addColorStop(0, sh); g.addColorStop(1, cl); ctx.fillStyle = g; ctx.fillRect(RIM, RIM, 8, BH - 2 * RIM);
+    g = ctx.createLinearGradient(BW - RIM, 0, BW - RIM - 6, 0); g.addColorStop(0, sh); g.addColorStop(1, cl); ctx.fillStyle = g; ctx.fillRect(BW - RIM - 6, RIM, 6, BH - 2 * RIM);
+  }
+
+  function text(s, x, y, size, col, font, align, alpha) {
+    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+    ctx.font = size + 'px ' + (font || SCRIPT); ctx.fillStyle = col; ctx.textAlign = align || 'center'; ctx.textBaseline = 'alphabetic';
+    ctx.fillText(s, x, y); ctx.globalAlpha = 1;
+  }
+  function wrap(s, maxW) {
+    const words = s.split(' '), out = []; let cur = '';
+    for (const w of words) { const t = cur ? cur + ' ' + w : w; if (ctx.measureText(t).width > maxW && cur) { out.push(cur); cur = w; } else cur = t; }
+    if (cur) out.push(cur); return out;
+  }
+  function drawLifeSheet(x, y, state, t) {
+    ctx.save(); ctx.translate(x, y);
+    if (state === 'ok') {
+      ctx.rotate(-0.06);
+      const s = 1 + 0.25 * G.lifePop;
+      ctx.scale(s, s);
+      ctx.fillStyle = rgba(C.shadow, 0.6); ctx.fillRect(-5, -6, 12, 15);
+      ctx.fillStyle = C.paper; ctx.fillRect(-6, -7.5, 12, 15);
+      ctx.strokeStyle = rgba(C.pencil, 0.5); ctx.lineWidth = 0.6; ctx.beginPath(); ctx.arc(0, 0, 3.4, 0, TAU); ctx.stroke();
+    } else {
+      const k = easeOut(t / 0.4);
+      ctx.rotate(0.3 * k); ctx.scale(1 - 0.3 * k, 1 - 0.3 * k);
+      const col = mix(C.paper, C.grey, k);
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      const pts = [[-6, -7], [-1, -5], [5, -7.5], [4, -1], [6.5, 6], [0, 4], [-5, 7.5], [-4, 0]];
+      pts.forEach(([px, py], i) => { const qx = lerp(i % 2 ? px : px, px * 0.8, k), qy = lerp(py, py * 0.85, k); if (i) ctx.lineTo(qx, qy); else ctx.moveTo(qx, qy); });
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = rgba(C.shadow, 0.35 * k); ctx.lineWidth = 0.6;
+      ctx.beginPath(); ctx.moveTo(-4, -4); ctx.lineTo(1, 1); ctx.lineTo(4, -3); ctx.moveTo(-2, 4); ctx.lineTo(2, 0); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawStrip() {
+    // dark strip (covers the notch area too)
+    ctx.fillStyle = C.strip; ctx.fillRect(-OX / S - 2, -OY / S - 2, W / S + 4, OY / S + 2);
+    // twine
+    ctx.strokeStyle = C.twine; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(-OX / S - 2, -66); ctx.quadraticCurveTo(BW / 2, -50, BW + OX / S + 2, -66); ctx.stroke();
+    // falling prints
+    for (const c of drops) { ctx.save(); ctx.globalAlpha = 1 - c.t; ctx.translate(c.x, c.y); ctx.rotate(c.rot); drawCard(c.pr, 30); ctx.restore(); }
+    // prints on the line
+    for (const c of line) {
+      const y = lineY(c.x) + 1;
+      const sw = 0.5 * Math.exp(-c.sw * 3) * Math.sin(c.sw * 9);
+      ctx.save(); ctx.translate(c.x, y); ctx.rotate(c.pr.tilt + sw); drawCard(c.pr, 30); ctx.restore();
+      drawPeg(c.x, y);
+    }
+    // bookplate with the score
+    const px = BW / 2, top = -50;
+    ctx.strokeStyle = C.twine; ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.moveTo(px - 20, lineY(px - 20)); ctx.lineTo(px - 24, top); ctx.moveTo(px + 20, lineY(px + 20)); ctx.lineTo(px + 24, top); ctx.stroke();
+    ctx.fillStyle = rgba(C.shadow, 0.6); ctx.fillRect(px - 31, top + 2, 64, 27);
+    ctx.fillStyle = C.plate; ctx.fillRect(px - 32, top, 64, 27);
+    ctx.strokeStyle = C.rose; ctx.lineWidth = 0.9; ctx.strokeRect(px - 30, top + 2, 60, 23); ctx.lineWidth = 0.5; ctx.strokeRect(px - 28, top + 4, 56, 19);
+    const sc = G.mode === 'title' ? G.best : G.score;
+    ctx.font = 'italic 15px ' + NUM; ctx.fillStyle = C.plateText; ctx.textAlign = 'center'; ctx.fillText(fmt(sc), px, top + 19);
+    ctx.font = 'italic 9px ' + NUM; ctx.fillStyle = rgba(C.hud, 0.75);
+    ctx.fillText(G.mode === 'title' ? 'best' : 'best ' + fmt(Math.max(G.best, demo ? 0 : G.score)), px, -8);
+    // pause mark + sheet number (left, after the back zone)
+    if (G.mode === 'play' || G.mode === 'paused') {
+      ctx.fillStyle = rgba(C.hud, 0.85);
+      ctx.fillRect(68, -50, 3.2, 12); ctx.fillRect(75, -50, 3.2, 12);
+    }
+    if (G.mode !== 'title') text('Sheet ' + Math.max(1, G.n), 62, -12, 17, C.hud, SCRIPT, 'left');
+    // lives: three little blank sheets
+    for (let i = 0; i < 3; i++) {
+      const x = 302 + i * 18, y = -50;
+      if (G.mode === 'title' || i < G.lives) drawLifeSheet(x, y, 'ok');
+      else drawLifeSheet(x, y, 'spoiled', G.crumple[i] >= 0 ? G.crumple[i] : 1);
+    }
+    const streak = Math.min(5, 1 + G.inRow);
+    if (G.mode !== 'title' && streak > 1) {
+      ctx.save(); ctx.translate(320, -18); const s = 1 + 0.4 * G.streakPop; ctx.scale(s, s);
+      text('x' + streak, 0, 0, 17, C.rose, SCRIPT, 'center'); ctx.restore();
+    }
+  }
+  function flyerPose(f) {
+    const t = f.t, sh = f.sh, target = 30 / sh.side;
+    let x = sh.x, y = sh.y, sc = 1, rot = 0.052 * Math.sin(T * 0.3 + sh.rph), lift = 0, prA = 1, alpha = 1;
+    if (t < 0.15) { const k = t / 0.15; sc = lerp(1, 0.96, easeOut(k)); alpha = lerp(0.4, 1, k); prA = k; }
+    else if (t < 0.35) { const k = (t - 0.15) / 0.2; sc = lerp(0.96, 1.08, easeOut(k)); lift = 4 * k; }
+    else {
+      const k = easeInOut((t - 0.35) / 0.55);
+      const tx = SLOTS[3], ty = lineY(SLOTS[3]) + 1 + 15;
+      x = lerp(sh.x, tx, k); y = lerp(sh.y, ty, k) - Math.sin(k * Math.PI) * 50;
+      sc = lerp(1.08, target, k); rot = lerp(rot, f.pr.tilt, k); lift = 4 * (1 - k);
+    }
+    return { x, y, scale: sc, rot, alpha, pencil: 1 - Math.min(1, t / 0.3) * 0.6, pr: f.pr, prA, lift, shadow: 1 };
+  }
+
+  // ---------- frame ----------
+  function draw() {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = C.shadow; ctx.fillRect(0, 0, W, H);
+    const shx = G.shake > 0 ? U(-1, 1) * G.shake * 0.5 : 0, shy = G.shake > 0 ? U(-1, 1) * G.shake * 0.5 : 0;
+    const world = (dx, dy) => ctx.setTransform(DPR * S, 0, 0, DPR * S, DPR * (OX + dx * S), DPR * (OY + dy * S));
+    world(shx, shy);
+    ctx.drawImage(bg, 0, 0, BW, BH);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(RIM, RIM, BW - 2 * RIM, BH - 2 * RIM); ctx.clip();
+    for (const bl of blooms) drawBloom(bl);
+    if (sheet) {
+      const sh = sheet, ap = easeOut(sh.age / 0.5), lf = sh.life / sh.L;
+      drawSheet(sh, { x: sh.x, y: sh.y, scale: lerp(1.12, 1, ap), rot: 0.052 * Math.sin(T * 0.3 + sh.rph), alpha: 0.4 * ap, pencil: ap, life: lf, curl: lf < 0.25 ? (0.25 - lf) / 0.25 : 0, shadow: ap });
+    }
+    for (const s of spoiled) {
+      const k = s.t / 0.9, e = easeOut(k);
+      ctx.save(); ctx.globalAlpha = 1 - k;
+      drawSheet(s.sh, { x: s.sh.x + s.vx * s.t, y: s.sh.y + s.vy * s.t + 80 * s.t * s.t, scale: lerp(1, 0.35, e), rot: s.spin * s.t, alpha: lerp(0.5, 0.8, e), pencil: 1 - e, curl: 1 });
+      ctx.restore();
+    }
+    if (flyer && flyer.t < 0.35) drawSheet(flyer.sh, flyerPose(flyer));
+    drawSoaks();
+    if (P && (G.mode !== 'title')) drawPlayer();
+    drawPeels();
+    drawFx();
+    drawComb();
+    ctx.restore();
+    drawRim();
+    world(0, 0);
+    drawStrip();
+    if (flyer && flyer.t >= 0.35) { drawSheet(flyer.sh, flyerPose(flyer)); }
+    for (const p of pops) {
+      const k = p.t / p.dur, a = k < 0.7 ? 1 : 1 - (k - 0.7) / 0.3;
+      const y = p.y - 22 * easeOut(k);
+      text(p.text, p.x + 1, y + 1.2, p.size, C.shadow, SCRIPT, 'center', a * 0.7);
+      text(p.text, p.x, y, p.size, C.cream, SCRIPT, 'center', a);
+    }
+    if (G.mode === 'title') drawTitle();
+    else if (G.mode === 'paused') drawPaused();
+    else if (G.mode === 'over') drawOver();
+  }
+  function paperCard(x, y, w, h, alpha) {
+    ctx.save(); ctx.globalAlpha = alpha;
+    ctx.fillStyle = rgba(C.shadow, 0.55); ctx.fillRect(x + 4, y + 6, w, h);
+    ctx.fillStyle = C.paper; ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = C.chain; ctx.lineWidth = 0.8; ctx.beginPath();
+    for (let cx = x + 10; cx < x + w; cx += 14) { ctx.moveTo(cx, y); ctx.lineTo(cx, y + h); } ctx.stroke();
+    ctx.restore();
+  }
+  const titleStone = [{ rad: 40, c: 2 }, { rad: 36, c: 1 }, { rad: 31.5, c: 3 }, { rad: 27, c: 0 }, { rad: 23.5, c: 2 }, { rad: 19, c: 1 }, { rad: 15, c: 3 }, { rad: 11.5, c: 0 }];
+  function drawTitle() {
+    const cx = BW / 2;
+    const y0 = Math.max(78, BH * 0.14);
+    text('Mottlemere', cx + 1.5, y0 + 2, 52, C.shadow, SCRIPT, 'center', 0.6);
+    text('Mottlemere', cx, y0, 52, C.hud, SCRIPT, 'center');
+    ctx.strokeStyle = C.rose; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(cx - 80, y0 + 14); ctx.quadraticCurveTo(cx, y0 + 6, cx + 80, y0 + 14); ctx.stroke();
+    ctx.font = 'italic 12.5px ' + NUM; ctx.fillStyle = rgba(C.hud, 0.85); ctx.textAlign = 'center';
+    ctx.fillText('Soak up smaller inks. Grow to fit. Print the sheet.', cx, y0 + 34);
+    // a marbled stone floating on the bath
+    const sy = y0 + 34 + Math.max(60, BH * 0.11) + Math.sin(T * 1.1) * 3;
+    ctx.fillStyle = rgba(C.shadow, 0.35); blobPath(cx + 3, sy + 4, 41, T * 0.6, 0, 0); ctx.fill();
+    ctx.strokeStyle = rgba(C.cream, 0.2); ctx.lineWidth = 6; blobPath(cx, sy, 43, T * 0.6, 0, 0); ctx.stroke();
+    drawStone(cx, sy, titleStone, 8, T * 0.6, Math.PI * 0.2, 0.05);
+    ctx.strokeStyle = C.cream; ctx.lineWidth = 2; blobPath(cx, sy, 39, T * 0.6, Math.PI * 0.2, 0.05); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.arc(cx, sy, 28, Math.PI * 1.12, Math.PI * 1.38); ctx.stroke(); ctx.lineCap = 'butt';
+    // rules card
+    const rules = ['Drag anywhere to steer your ink.', 'Touch smaller blooms to soak them up. A new colour adds a band.',
+      'Grow to fit between the sheet\'s circles, then glide onto it to print.', 'Bigger blooms (dashed rim) steal your outer band. With no bands left, you sink.',
+      'Three spoiled sheets and the bath is done.'];
+    ctx.font = 'italic 13px ' + NUM;
+    const lines = []; rules.forEach((r, i) => { wrap(r, 232).forEach((l, j) => lines.push({ n: j === 0 ? (i + 1) + '' : '', l })); });
+    const lh = 17, ch = lines.length * lh + 30, cw = 296;
+    const top = sy + 62;
+    paperCard(cx - cw / 2, top, cw, ch, 1);
+    lines.forEach((ln, i) => {
+      const y = top + 24 + i * lh;
+      if (ln.n) { ctx.font = 'italic 14px ' + NUM; ctx.fillStyle = C.rose; ctx.textAlign = 'right'; ctx.fillText(ln.n, cx - cw / 2 + 32, y); }
+      ctx.font = 'italic 13px ' + NUM; ctx.fillStyle = C.pencil; ctx.textAlign = 'left'; ctx.fillText(ln.l, cx - cw / 2 + 42, y);
+    });
+    const ty = Math.min(BH - 24, top + ch + 44);
+    text('Tap to begin', cx, ty, 28, C.hud, SCRIPT, 'center', 0.65 + 0.35 * Math.sin(T * 3));
+  }
+  function drawPaused() {
+    ctx.fillStyle = rgba(C.shadow, 0.55); ctx.fillRect(0, 0, BW, BH);
+    text('Paused', BW / 2, BH * 0.45, 46, C.hud, SCRIPT);
+    ctx.font = 'italic 14px ' + NUM; ctx.fillStyle = rgba(C.hud, 0.85); ctx.textAlign = 'center';
+    ctx.fillText('tap to carry on', BW / 2, BH * 0.45 + 32);
+  }
+  function drawOver() {
+    const a = easeOut((G.overT - 0.5) / 0.4);
+    if (a <= 0) return;
+    ctx.fillStyle = rgba(C.shadow, 0.4 * a); ctx.fillRect(0, 0, BW, BH);
+    const cw = 296, chh = 330, x = BW / 2 - cw / 2, y = BH * 0.5 - chh / 2 + (1 - a) * 30;
+    paperCard(x, y, cw, chh, a);
+    ctx.save(); ctx.globalAlpha = a;
+    const cx = BW / 2;
+    text(G.overWhy === 'spoil' ? 'Three sheets spoiled' : 'Your ink sinks', cx, y + 44, 28, C.rose, SCRIPT);
+    ctx.font = 'italic 46px ' + NUM; ctx.fillStyle = C.plateText; ctx.textAlign = 'center'; ctx.fillText(fmt(G.score), cx, y + 102);
+    ctx.font = 'italic 14px ' + NUM; ctx.fillStyle = G.newBest ? C.rose : C.pencil;
+    ctx.fillText(G.newBest ? 'a new best' : 'best ' + fmt(G.best), cx, y + 126);
+    ctx.fillStyle = C.pencil; ctx.font = 'italic 13px ' + NUM;
+    ctx.fillText('sheets printed ' + G.printed + '   ·   most bands ' + G.mostBands, cx, y + 154);
+    // the last prints, larger
+    const n = line.length;
+    if (n) {
+      const size = 50, gap = 12, tw = n * size + (n - 1) * gap;
+      line.forEach((c, i) => { ctx.save(); ctx.translate(cx - tw / 2 + size / 2 + i * (size + gap), y + 176); ctx.rotate(c.pr.tilt); drawCard(c.pr, size); ctx.restore(); });
+    } else {
+      ctx.font = 'italic 13px ' + NUM; ctx.fillStyle = rgba(C.pencil, 0.7); ctx.fillText('no prints on the line this time', cx, y + 206);
+    }
+    if (G.overT > 0.45) text('Tap to play again', cx, y + chh - 26, 24, C.pencil, SCRIPT, 'center', a * (0.7 + 0.3 * Math.sin(T * 3)));
+    ctx.restore();
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    let dt = (now - last) / 1000; last = now;
+    if (!(dt > 0)) dt = 0; dt = Math.min(dt, 0.05);
+    if (G.mode !== 'paused' && dt > 0) {
+      processInput(dt);
+      const steps = Math.max(1, Math.ceil(dt * 60 - 0.01)), h = dt / steps;
+      for (let i = 0; i < steps; i++) step(h);
+    }
+    if (bgDirty) renderBg();
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // title-screen bath
+  P = newPlayer(BW / 2, BH * 0.6, false);
+  marbleNew();
+  populate();
+  renderBg();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: () => ({ mode: G.mode, score: G.score }),
+    demo(on) {
+      demo = !!on;
+      if (demo && (G.mode === 'title' || G.mode === 'over')) { startRun(); return; }
+      if (demo && G.mode === 'paused') G.mode = 'play';
+      if (demo && G.mode === 'play' && G.t < 3 && G.printed === 0) warmup();
+    }
+  };
+})();
+</script>
+</body>
+</html>

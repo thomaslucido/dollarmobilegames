@@ -180,5 +180,15 @@
     "added": "2026-12-12",
     "accent": "#6aa9d0",
     "status": "built"
+  },
+  {
+    "slug": "mottlemere",
+    "name": "Mottlemere",
+    "tagline": "Soak up smaller inks. Grow to fit. Print the sheet.",
+    "genre": "ink-marbling absorb-and-grow arcade",
+    "bundleId": "com.thomaslucido.mottlemere",
+    "added": "2026-12-14",
+    "accent": "#e05a7a",
+    "status": "built"
   }
 ]

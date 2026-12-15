@@ -168,5 +168,15 @@
     "slug": "fernlace",
     "status": "built",
     "why": "QA passed first round; original single-player frost-on-glass take with drop physics as the hazard."
+  },
+  {
+    "date": "2026-12-14",
+    "trend": "absorb-and-grow (swallow smaller, grow bigger)",
+    "evidence": "Grow-by-absorbing title #8 top free in the 2026-12-03 snapshot; carried as a rising candidate in scout reports 12-12 and 12-14",
+    "concept": "Steer a bead of ink on a marbling bath, soak up smaller blooms as concentric colour bands, and grow into each floating sheet's size window to print it. Printing shrinks you back to a bead; bigger blooms steal bands; a comb re-marbles the bath.",
+    "name": "Mottlemere",
+    "slug": "mottlemere",
+    "status": "built",
+    "why": "Picked over untangle/unjam because Burrowbank already owns the tap-to-exit verb. Twist: fitting a size window, not endless growth; varied colours score more bands."
   }
 ]
