@@ -178,5 +178,15 @@
     "slug": "mottlemere",
     "status": "built",
     "why": "Picked over untangle/unjam because Burrowbank already owns the tap-to-exit verb. Twist: fitting a size window, not endless growth; varied colours score more bands."
+  },
+  {
+    "date": "2026-12-19",
+    "trend": "physics drop and slice",
+    "evidence": "Scout 2026-12-19 trend #2: physics drop/release puzzles in the 2026-12-03 US top free snapshot (four titles between #29 and #96); single snapshot, low to medium confidence.",
+    "concept": "A harbour crane trolley swings a chain of cargo on a pendulum. Tap to open the hook and drop it into passing rowing boats, or hold to hook more loads on for a chain multiplier, at the risk of dipping into the sea. Flag colours score double, boats have limited room, and the day runs from morning to a squall.",
+    "name": "Quayswing",
+    "slug": "quayswing",
+    "status": "built",
+    "why": "QA PASS after 1 fix round (difficulty retuned so a new player gets roughly 2.5 to 3+ minutes). Physics release is new for the studio, and so is the pixel-art harbour look. The orchestrator sent the first concept (swipe to cut ropes) back once because Cut the Rope Remastered is in the chart snapshot; the verb became tap/hold-release of a crane hook."
   }
 ]

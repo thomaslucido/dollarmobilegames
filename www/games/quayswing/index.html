@@ -1,0 +1,1186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Quayswing</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1f7a8c;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  canvas{display:block;image-rendering:pixelated}
+  #probe{position:fixed;left:0;top:0;width:0;height:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="probe"></div>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  const kit = GameKit.init({ slug: 'quayswing', backColor: '#fff6dc' });
+  const hasBack = !!document.getElementById('gk-back');
+  const cv = document.getElementById('c');
+  const probe = document.getElementById('probe');
+  const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, h); return c; };
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const snd = (f, d, t, v) => GameKit.sound(f, d, t, v);
+  const later = (ms, fn) => setTimeout(fn, ms);
+  const easeOutBack = (x) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
+
+  // ---------- palette (strict) ----------
+  const C = {
+    o: '#2a1b2e', wl: '#b0703f', wm: '#8a4f30', wd: '#4f2b22', cable: '#7a4e2c', iron: '#3b3140',
+    st: '#a89a8a', st2: '#7d7064', mortar: '#5e5349', plank: '#f4efe4', red: '#e04b3a', oil: '#e6b33a',
+    white: '#ffffff', spark: '#fff6dc', sun: '#fff3d6', lamp: '#ffe08a', rain: '#dfe8e4', tail: '#cfd8dc'
+  };
+  const PH = [
+    { sky: ['#ffe2b0', '#ffc79a', '#f7a28a'], sea: ['#1f7a8c', '#165a6b', '#6fc0bd'] },
+    { sky: ['#fff1c9', '#d9efd8', '#b5e0d6'], sea: ['#1f7a8c', '#165a6b', '#8fd6cf'] },
+    { sky: ['#ffd27a', '#ffb35c', '#f2885a'], sea: ['#24687a', '#184f5e', '#ffd27a'] },
+    { sky: ['#f0a7a0', '#d07a8c', '#8a5a7a'], sea: ['#1b4a5c', '#123747', '#e7a0b4'] },
+    { sky: ['#b9c4b8', '#8fa39c', '#6c8580'], sea: ['#2d5a5a', '#1f4242', '#cfe3dc'] }
+  ];
+
+  // ---------- pixel fonts (our own glyph tables) ----------
+  const F5 = {
+    A: [14, 17, 17, 31, 17, 17, 17], B: [30, 17, 17, 30, 17, 17, 30], C: [14, 17, 16, 16, 16, 17, 14], D: [30, 17, 17, 17, 17, 17, 30],
+    E: [31, 16, 16, 30, 16, 16, 31], F: [31, 16, 16, 30, 16, 16, 16], G: [14, 17, 16, 23, 17, 17, 15], H: [17, 17, 17, 31, 17, 17, 17],
+    I: [14, 4, 4, 4, 4, 4, 14], J: [7, 2, 2, 2, 2, 18, 12], K: [17, 18, 20, 24, 20, 18, 17], L: [16, 16, 16, 16, 16, 16, 31],
+    M: [17, 27, 21, 21, 17, 17, 17], N: [17, 17, 25, 21, 19, 17, 17], O: [14, 17, 17, 17, 17, 17, 14], P: [30, 17, 17, 30, 16, 16, 16],
+    Q: [14, 17, 17, 17, 21, 18, 13], R: [30, 17, 17, 30, 20, 18, 17], S: [15, 16, 16, 14, 1, 1, 30], T: [31, 4, 4, 4, 4, 4, 4],
+    U: [17, 17, 17, 17, 17, 17, 14], V: [17, 17, 17, 17, 17, 10, 4], W: [17, 17, 17, 21, 21, 21, 10], X: [17, 17, 10, 4, 10, 17, 17],
+    Y: [17, 17, 10, 4, 4, 4, 4], Z: [31, 1, 2, 4, 8, 16, 31],
+    '0': [14, 17, 19, 21, 25, 17, 14], '1': [4, 12, 4, 4, 4, 4, 14], '2': [14, 17, 1, 2, 4, 8, 31], '3': [31, 2, 4, 2, 1, 17, 14],
+    '4': [2, 6, 10, 18, 31, 2, 2], '5': [31, 16, 30, 1, 1, 17, 14], '6': [6, 8, 16, 30, 17, 17, 14], '7': [31, 1, 2, 4, 8, 8, 8],
+    '8': [14, 17, 17, 14, 17, 17, 14], '9': [14, 17, 17, 15, 1, 2, 12],
+    '!': [4, 4, 4, 4, 4, 0, 4], '.': [0, 0, 0, 0, 0, 0, 4], x: [0, 0, 17, 10, 4, 10, 17], '+': [0, 4, 4, 31, 4, 4, 0],
+    '-': [0, 0, 0, 31, 0, 0, 0], ' ': [0, 0, 0, 0, 0, 0, 0], ':': [0, 4, 4, 0, 4, 4, 0], '?': [14, 17, 1, 2, 4, 0, 4], "'": [4, 4, 8, 0, 0, 0, 0]
+  };
+  const F3 = {
+    A: [2, 5, 7, 5, 5], B: [6, 5, 6, 5, 6], C: [3, 4, 4, 4, 3], D: [6, 5, 5, 5, 6], E: [7, 4, 6, 4, 7], F: [7, 4, 6, 4, 4], G: [3, 4, 5, 5, 3],
+    H: [5, 5, 7, 5, 5], I: [7, 2, 2, 2, 7], J: [1, 1, 1, 5, 2], K: [5, 5, 6, 5, 5], L: [4, 4, 4, 4, 7], M: [5, 7, 7, 5, 5], N: [6, 5, 5, 5, 5],
+    O: [2, 5, 5, 5, 2], P: [6, 5, 6, 4, 4], Q: [2, 5, 5, 6, 3], R: [6, 5, 6, 5, 5], S: [3, 4, 2, 1, 6], T: [7, 2, 2, 2, 2], U: [5, 5, 5, 5, 7],
+    V: [5, 5, 5, 5, 2], W: [5, 5, 7, 7, 5], X: [5, 5, 2, 5, 5], Y: [5, 5, 2, 2, 2], Z: [7, 1, 2, 4, 7],
+    '0': [7, 5, 5, 5, 7], '1': [2, 6, 2, 2, 7], '2': [6, 1, 2, 4, 7], '3': [6, 1, 2, 1, 6], '4': [5, 5, 7, 1, 1], '5': [7, 4, 6, 1, 6],
+    '6': [3, 4, 7, 5, 7], '7': [7, 1, 1, 2, 2], '8': [7, 5, 7, 5, 7], '9': [7, 5, 7, 1, 6],
+    '!': [2, 2, 2, 0, 2], '.': [0, 0, 0, 0, 2], '+': [0, 2, 7, 2, 0], '-': [0, 0, 7, 0, 0], x: [0, 5, 2, 5, 0], ':': [0, 2, 0, 2, 0],
+    "'": [2, 2, 0, 0, 0], ',': [0, 0, 0, 2, 4], '/': [1, 1, 2, 4, 4], '?': [6, 1, 2, 0, 2], ' ': [0, 0, 0, 0, 0]
+  };
+  const tcache = new Map();
+  function textCanvas(s, big, sc, col, sh) {
+    const key = s + '|' + (big ? 1 : 0) + sc + col + sh;
+    let c = tcache.get(key);
+    if (c) return c;
+    const font = big ? F5 : F3, gw = big ? 5 : 3, gh = big ? 7 : 5, adv = gw + 1;
+    c = mk((s.length * adv - 1) * sc, gh * sc + (sh ? 1 : 0));
+    const x = c.getContext('2d');
+    const paint = (colr, oy) => {
+      x.fillStyle = colr;
+      for (let i = 0; i < s.length; i++) {
+        const gl = font[s[i]] || font[' '];
+        for (let r = 0; r < gh; r++) for (let q = 0; q < gw; q++) if (gl[r] & (1 << (gw - 1 - q))) x.fillRect((i * adv + q) * sc, r * sc + oy, sc, sc);
+      }
+    };
+    if (sh) paint(sh, 1);
+    paint(col, 0);
+    if (tcache.size > 400) tcache.clear();
+    tcache.set(key, c);
+    return c;
+  }
+  function text(s, x, y, o) {
+    const c = textCanvas(s, !!o.big, o.sc || 1, o.col, o.sh || '');
+    const al = o.al || 'c';
+    const dx = al === 'c' ? Math.round(x - c.width / 2) : al === 'r' ? Math.round(x - c.width) : Math.round(x);
+    g.drawImage(c, dx, Math.round(y));
+    return c.width;
+  }
+  function wrap(s, maxW) {
+    const words = s.split(' '), out = [];
+    let cur = '';
+    for (const w of words) {
+      const t = cur ? cur + ' ' + w : w;
+      if (t.length * 4 - 1 > maxW && cur) { out.push(cur); cur = w; } else cur = t;
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  // ---------- sprites from string maps ----------
+  const LOADS = [
+    { a: '#e04b3a', s: '#a8302a', p: '#f48a6c', map: [
+      '.....i.....',
+      'ooooooooooo',
+      'opaaaaaaaso',
+      'oppaaaaaaso',
+      'oappaaaaaso',
+      'oaappaaaaso',
+      'oaaappaaaso',
+      'oaaaappaaso',
+      'oaaaaappaso',
+      'oaaaaaappso',
+      'ossssssssso',
+      'ooooooooooo'], mini: ['ooooo', 'opaao', 'oapao', 'oaapo', 'ooooo'] },
+    { a: '#e6b33a', s: '#b07f1f', p: '#4f2b22', map: [
+      '.....i.....',
+      '....oao....',
+      '...owwwo...',
+      '..oaaaaao..',
+      '.oaaaaaaso.',
+      'oaaaaaaaaso',
+      'oaaaaaaaaso',
+      'oaaaaaaaaso',
+      'oaaaaaaasso',
+      '.ossssssso.',
+      '..ooooooo..'], mini: ['.owo.', 'oaaao', 'oaaao', 'oaaso', '.ooo.'] },
+    { a: '#3d5ccf', s: '#2a3f96', p: '#4f2b22', map: [
+      '....i.....',
+      '..oooooo..',
+      '.oaaaaaso.',
+      'oaaaaaaaso',
+      'ohhhhhhhho',
+      'oaaaaaaaso',
+      'oaaaaaaaso',
+      'oaaaaaaaso',
+      'oaaaaaaaso',
+      'ohhhhhhhho',
+      'oaaaaaaaso',
+      '.osssssso.',
+      '..oooooo..'], mini: ['.ooo.', 'ohhho', 'oaaao', 'ohhho', '.ooo.'] },
+    { a: '#5aa83c', s: '#3c7a26', p: '#cfd8dc', map: [
+      '......i.....',
+      '.t....i...t.',
+      '.tt...i..tt.',
+      'oooooooooooo',
+      'oaaaaaaaaaso',
+      'oasasasasaso',
+      'osasasasasao',
+      'oasasasasaso',
+      'osasasasasao',
+      '.oasasasaso.',
+      '..oooooooo..'], mini: ['t...t', 'ooooo', 'oasao', 'osaso', '.ooo.'] }
+  ];
+  function palFor(t) {
+    return (ch) => ({ o: C.o, i: C.iron, w: C.wd, h: C.wd, t: C.tail, r: C.red, W: C.white, a: t && t.a, s: t && t.s, p: t && t.p, c: C.plank, y: C.oil, m: C.mortar }[ch]);
+  }
+  function mapToCanvas(map, pal) {
+    const c = mk(map[0].length, map.length), x = c.getContext('2d');
+    for (let r = 0; r < map.length; r++) for (let q = 0; q < map[r].length; q++) {
+      const ch = map[r][q];
+      if (ch === '.' || ch === ' ') continue;
+      x.fillStyle = pal(ch); x.fillRect(q, r, 1, 1);
+    }
+    return c;
+  }
+  // nearest-neighbour rotation around the shackle pixel, 16 baked steps, no anti-aliasing
+  function bakeRot(base, pivX, pivY) {
+    const w = base.width, h = base.height;
+    const src = base.getContext('2d').getImageData(0, 0, w, h).data;
+    let md = 0;
+    for (const [cx, cy] of [[0, 0], [w, 0], [0, h], [w, h]]) md = Math.max(md, Math.hypot(cx - pivX, cy - pivY));
+    const S = 2 * Math.ceil(md) + 2, half = S / 2, list = [];
+    for (let k2 = 0; k2 < 16; k2++) {
+      const th = k2 * Math.PI / 8, co = Math.cos(th), si = Math.sin(th);
+      const c = mk(S, S), x = c.getContext('2d'), id = x.createImageData(S, S), d = id.data;
+      for (let dy = 0; dy < S; dy++) for (let dx = 0; dx < S; dx++) {
+        const vx = dx + 0.5 - half, vy = dy + 0.5 - half;
+        const sx = Math.floor(co * vx + si * vy + pivX), sy = Math.floor(-si * vx + co * vy + pivY);
+        if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+        const si4 = (sy * w + sx) * 4;
+        if (src[si4 + 3] < 128) continue;
+        const di = (dy * S + dx) * 4;
+        d[di] = src[si4]; d[di + 1] = src[si4 + 1]; d[di + 2] = src[si4 + 2]; d[di + 3] = 255;
+      }
+      x.putImageData(id, 0, 0);
+      list.push(c);
+    }
+    return { S, half, list };
+  }
+  const SPR = LOADS.map((t) => {
+    const base = mapToCanvas(t.map, palFor(t));
+    const pivX = t.map[0].indexOf('i');
+    const r = bakeRot(base, pivX, 0), rc = bakeRot(base, Math.floor(base.width / 2), Math.floor(base.height / 2));
+    return {
+      base, w: base.width, h: base.height, pivX, rot: r.list, half: r.half, rotC: rc.list, halfC: rc.half,
+      cx: base.width / 2 - pivX - 0.5, cy: base.height / 2, bx: base.width / 2 - pivX - 0.5, by: base.height - 0.5,
+      mini: mapToCanvas(t.mini, palFor(t))
+    };
+  });
+  const HH = 6; // half height of a load for catching
+  const RING = mapToCanvas(['.ooooo.', 'orrrWWo', 'oroooWo', 'oro.oWo', 'oWoooro', 'oWWrrro', '.ooooo.'], palFor());
+  const RING_OFF = mapToCanvas(['.ooooo.', 'o.....o', 'o.ooo.o', 'o.o.o.o', 'o.ooo.o', 'o.....o', '.ooooo.'], palFor());
+  const PAUSE = mapToCanvas(['.......', '.oo.oo.', '.oo.oo.', '.oo.oo.', '.oo.oo.', '.oo.oo.', '.......'], palFor());
+  const HOOK_C = mapToCanvas(['.ooo.', 'oicio', 'oiiio', 'oo.oo', '.o.o.'], palFor());
+  const HOOK_O = mapToCanvas(['.ooo.', 'oicio', 'oiiio', 'o...o', 'o...o'], palFor());
+  const SIGNS = 'QUAYSWING'.split('').map((ch) => {
+    const c = mk(9, 11), x = c.getContext('2d');
+    x.fillStyle = C.o; x.fillRect(0, 0, 9, 11);
+    x.fillStyle = C.wm; x.fillRect(1, 1, 7, 9);
+    x.fillStyle = C.wl; x.fillRect(1, 1, 7, 1);
+    x.fillStyle = C.wd; x.fillRect(1, 9, 7, 1);
+    x.fillStyle = C.iron; x.fillRect(4, 0, 1, 1);
+    x.fillStyle = C.spark;
+    const gl = F5[ch];
+    for (let r = 0; r < 7; r++) for (let q = 0; q < 5; q++) if (gl[r] & (1 << (4 - q))) x.fillRect(2 + q, 2 + r, 1, 1);
+    return c;
+  });
+  const SIGN_CAB = [6, 9, 7, 10, 6, 10, 7, 9, 6];
+  const RULES = [
+    'TAP TO OPEN THE HOOK. THE CARGO FALLS.',
+    'LAND IT IN A PASSING BOAT.',
+    'HOLD TO HOOK ON MORE. LET GO TO SEND THEM ALL.',
+    "MATCH THE BOAT'S FLAG FOR DOUBLE.",
+    'LOSE FIVE LOADS AND THE QUAY CLOSES.'
+  ];
+
+  // ---------- world constants ----------
+  const G = 320, SUB = 1 / 120, LINK = 18, CSEG = 22 / 3, ITER = 12, DAMP = Math.sqrt(0.996), DAMP_FREE = 0.9997, ACC = 120;
+  const CROSSINGS = 5;
+  const IM_CABLE = 2, IM_HOOK = 1, IM_LOAD = 0.7;
+  const nd = (x, y, im) => ({ x, y, px: x, py: y, im });
+
+  // ---------- state ----------
+  let W = 195, H = 422, k = 4, dpr = 2, safeTop = 0, beamY = 28, yw = 330, pauseX = 4;
+  const off = mk(W, H);
+  let g = off.getContext('2d'), stC = null, bgC = null, bgKey = '', screen = null;
+  let mode = 'title', T = 0, clock = 0, score = 0, best = kit.best(), rings = 5, overT = 0;
+  let landedN = 0, boatsFull = 0, lastOver = null, signUpT = -1;
+  let firstRun = !kit.get('played', false), didDrop = false, didHold = false;
+  let demo = false, pressing = false, activePointer = null, holdClock = 0, autoClock = 4, emptyT = 0, pawlT = 0, rackSlide = 0;
+  let shakeT = 0, physAcc = 0, ready = false, lane1Announced = false, ringBlink = 0, scorePop = 0;
+  const trolley = { x: 100, v: 0, target: 100, pause: 1 };
+  const rig = { pin: nd(0, 0, 0), c1: nd(0, 0, IM_CABLE), c2: nd(0, 0, IM_CABLE), hook: nd(0, 0, IM_HOOK) };
+  let hang = [], falling = [], chains = [], next = [], hist = [];
+  const lanes = [{ off: 6, boat: null, wait: 0 }, { off: 2, boat: null, wait: 0 }];
+  const wind = { acc: 0, next: 32, tele: false, on: false, u: 0, dir: 1, peak: 0 };
+  let parts = [], foams = [], floaters = [], streaks = [], rain = [], debris = [], sparkles = [], crests = [];
+
+  function params(t) {
+    const sq = Math.max(0, t - 240);
+    // tuned in playtests (QA variant A): a gentler crew and trolley, wider decks, longer-staying boats.
+    // The squall ramp continues from where the main curve is at 240 s (6 s) instead of jumping.
+    return {
+      vtr: Math.min(45, 22 + 0.12 * t),
+      tauto: t < 240 ? Math.max(5, 14 - t / 30) : Math.max(3, 6 - 0.01 * sq),
+      vb: Math.min(40, 16 + 0.12 * t),
+      capMax: t < 60 ? 4 : t < 120 ? 5 : 6,
+      dw: Math.max(34, 42 - 8 * t / 150),
+      gust: t < 30 ? 0 : Math.min(70, 15 + 0.35 * (t - 30)),
+      gap: t < 240 ? [7, 12] : [3.5, 6],
+      bob: Math.min(4, 1 + t / 60),
+      types: t < 90 ? 3 : 4
+    };
+  }
+  let curP = params(0);
+
+  // ---------- layout ----------
+  function layout(s) {
+    dpr = s.dpr;
+    const devW = cv.width, devH = cv.height;
+    k = Math.max(2, Math.round(devW / 192));
+    W = Math.ceil(devW / k); H = Math.ceil(devH / k);
+    off.width = W; off.height = H;
+    g = off.getContext('2d'); g.imageSmoothingEnabled = false;
+    const sCss = probe.getBoundingClientRect().height || 0;
+    safeTop = Math.ceil(sCss * dpr / k);
+    beamY = safeTop + 28; yw = H - 92;
+    pauseX = hasBack ? Math.ceil(60 * dpr / k) : 4;
+    bgKey = '';
+    buildStatic();
+    crests = [];
+    for (let i = 0; i < 26; i++) crests.push({ x: rnd(0, W), y: Math.round(rnd(yw + 4, H - 4)), sp: rnd(2, 6) * (i % 2 ? 1 : -1) });
+    trolley.x = clamp(trolley.x, 18, W - 14); trolley.target = clamp(trolley.target, 18, W - 14);
+    if (ready) resetRig();
+  }
+
+  function buildStatic() {
+    stC = mk(W, H);
+    const s = stC.getContext('2d');
+    const R = (x, y, w, h, c) => { s.fillStyle = c; s.fillRect(x, y, w, h); };
+    // stone quay pillar
+    const pt = beamY - 3, pb = yw + 3;
+    R(0, pt - 1, 11, 1, C.o);
+    for (let y = pt; y < pb; y++) {
+      const r = y - pt;
+      R(0, y, 7, 1, C.st); R(7, y, 2, 1, C.st2); R(9, y, 1, 1, C.o);
+      if (r % 6 === 5) R(0, y, 9, 1, C.mortar);
+      else R(Math.floor(r / 6) % 2 ? 2 : 5, y, 1, 1, C.mortar);
+    }
+    // crane beam: outline, light, mid, dark, outline
+    R(0, beamY, W, 1, C.o); R(0, beamY + 1, W, 1, C.wl); R(0, beamY + 2, W, 1, C.wm); R(0, beamY + 3, W, 1, C.wd); R(0, beamY + 4, W, 1, C.o);
+    for (let x = 5; x < W; x += 13) { R(x, beamY + 2, 2, 1, C.wd); R(x + 6, beamY + 1, 1, 1, C.wm); }
+    for (let x = 14; x < W; x += 32) { R(x, beamY + 2, 1, 1, C.iron); R(x, beamY + 1, 1, 1, C.wd); }
+    // diagonal timber brace
+    for (let i = 0; i <= 19; i++) {
+      const x = 9 + i, y = beamY + 24 - i;
+      R(x, y, 1, 1, C.o); R(x, y + 1, 1, 1, C.wl); R(x, y + 2, 1, 1, C.wm); R(x, y + 3, 1, 1, C.o);
+    }
+    // lamp bracket and housing
+    R(9, beamY + 30, 4, 1, C.iron);
+    R(11, beamY + 31, 4, 6, C.o); R(12, beamY + 32, 2, 1, C.iron); R(12, beamY + 35, 2, 1, C.iron);
+  }
+
+  // ---------- background (sky + sun + sea bands), rebuilt only when the hour changes ----------
+  const rowHash = (y) => (Math.imul(y + 11, 2654435761) >>> 0) / 4294967296;
+  function phaseInfo() {
+    const t = mode === 'title' ? 0 : T;
+    const p = t < 60 ? 0 : t < 120 ? 1 : t < 180 ? 2 : t < 240 ? 3 : 4;
+    const f = p === 0 ? 1 : Math.min(1, (t - [0, 60, 120, 180, 240][p]) / 4);
+    return { p, f };
+  }
+  function curPal() { const { p, f } = phaseInfo(); return f > 0.5 ? PH[p] : PH[Math.max(0, p - 1)]; }
+  function bgUpdate() {
+    const { p, f } = phaseInfo();
+    const key = p + ':' + Math.floor(f * 16) + ':' + W + 'x' + H + ':' + yw;
+    if (key === bgKey) return;
+    bgKey = key;
+    if (!bgC || bgC.width !== W || bgC.height !== H) bgC = mk(W, H);
+    const x = bgC.getContext('2d');
+    const a = PH[Math.max(0, p - 1)], b = PH[p];
+    const b1 = Math.round(yw * 0.36), b2 = Math.round(yw * 0.68);
+    for (let y = 0; y < H; y++) {
+      const pal = rowHash(y) < f ? b : a;
+      let c0, c1 = null;
+      if (y < yw) {
+        c0 = pal.sky[y < b1 ? 0 : y < b2 ? 1 : 2];
+        if (y === b1 - 1 || y === b1) { c0 = pal.sky[0]; c1 = pal.sky[1]; }
+        if (y === b2 - 1 || y === b2) { c0 = pal.sky[1]; c1 = pal.sky[2]; }
+      } else {
+        const dy = y - yw;
+        c0 = dy < 40 ? pal.sea[0] : pal.sea[1];
+        if (dy === 38 || dy === 39) { c0 = pal.sea[0]; c1 = pal.sea[1]; }
+      }
+      x.fillStyle = c0; x.fillRect(0, y, W, 1);
+      if (c1) { x.fillStyle = c1; for (let i = y & 1; i < W; i += 2) x.fillRect(i, y, 1, 1); }
+    }
+    if (p <= 2 || (p === 3 && f < 0.5)) {
+      x.fillStyle = C.sun;
+      const sx = W - 36, sy = yw - 1, r = 9;
+      for (let dy = -r; dy <= 0; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r + 2) x.fillRect(sx + dx, sy + dy, 1, 1);
+    }
+  }
+
+  // ---------- drawing helpers ----------
+  const rect = (x, y, w, h, c) => { g.fillStyle = c; g.fillRect(x, y, w, h); };
+  function line(x0, y0, x1, y1, col, dot) {
+    x0 = Math.floor(x0); y0 = Math.floor(y0); x1 = Math.floor(x1); y1 = Math.floor(y1);
+    g.fillStyle = col;
+    const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy, i = 0;
+    for (;;) {
+      if (!dot || (i & 1) === 0) g.fillRect(x0, y0, 1, 1);
+      if ((x0 === x1 && y0 === y1) || i > 1500) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+      i++;
+    }
+  }
+  function ringPx(cx, cy, r, col) {
+    g.fillStyle = col;
+    for (let dy = -r - 1; dy <= r + 1; dy++) for (let dx = -r - 1; dx <= r + 1; dx++) {
+      const d = Math.hypot(dx, dy);
+      if (Math.abs(d - r) < 0.5) g.fillRect(cx + dx, cy + dy, 1, 1);
+    }
+  }
+  const rotv = (u, v, a) => { const c = Math.cos(a), s = Math.sin(a); return { x: u * c - v * s, y: u * s + v * c }; };
+  function centreOf(l) {
+    if (l.cm) return { x: l.n.x, y: l.n.y };
+    const s = SPR[l.t], r = rotv(s.cx, s.cy, l.ang);
+    return { x: l.n.x + r.x, y: l.n.y + r.y };
+  }
+  // a free load with no links tumbles around its own middle, so move its physics point there
+  function toCentre(f) {
+    const c = centreOf(f), dx = c.x - f.n.x, dy = c.y - f.n.y;
+    f.n.x += dx; f.n.px += dx; f.n.y += dy; f.n.py += dy;
+    f.cm = true;
+  }
+  function bottomOf(l) { const s = SPR[l.t], r = rotv(s.bx, s.by, l.ang); return { x: l.n.x + r.x, y: l.n.y + r.y }; }
+  function drawLoad(t, x, y, ang, cm) {
+    const s = SPR[t];
+    const idx = ((Math.round(ang / (Math.PI / 8)) % 16) + 16) % 16;
+    if (cm) g.drawImage(s.rotC[idx], Math.floor(x) - s.halfC, Math.floor(y) - s.halfC);
+    else g.drawImage(s.rot[idx], Math.floor(x) - s.half, Math.floor(y) - s.half);
+  }
+
+  // ---------- physics ----------
+  function integ(n, ax, h, damp) {
+    const vx = (n.x - n.px) * damp, vy = (n.y - n.py) * damp;
+    n.px = n.x; n.py = n.y;
+    n.x += vx + ax * h * h; n.y += vy + G * h * h;
+  }
+  function con(a, b, len) {
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 0.0001, w = a.im + b.im;
+    if (!w) return;
+    const q = (d - len) / d / w;
+    a.x += dx * q * a.im; a.y += dy * q * a.im;
+    b.x -= dx * q * b.im; b.y -= dy * q * b.im;
+  }
+  function setVel(n, vx, vy, h) { n.px = n.x - vx * h; n.py = n.y - vy * h; }
+
+  function resetRig() {
+    const x = trolley.x, y = beamY + 9;
+    const set = (n, yy) => { n.x = n.px = x; n.y = n.py = yy; };
+    set(rig.pin, y); set(rig.c1, y + CSEG); set(rig.c2, y + 2 * CSEG); set(rig.hook, y + 22);
+    let yy = y + 22;
+    for (const l of hang) { yy += LINK; l.n.x = l.n.px = x; l.n.y = l.n.py = yy; l.len = LINK; l.grow = 1; }
+  }
+
+  function pickTarget() {
+    const lo = 18, hi = W - 14;
+    let t = trolley.x;
+    for (let i = 0; i < 20; i++) { t = rnd(lo, hi); if (Math.abs(t - trolley.x) >= 40) break; }
+    trolley.target = t;
+  }
+  function trolleyStep(h, vmax) {
+    const tr = trolley;
+    if (tr.pause > 0) { tr.pause -= h; tr.v = 0; if (tr.pause <= 0) pickTarget(); return; }
+    const dx = tr.target - tr.x, dir = dx >= 0 ? 1 : -1, dist = Math.abs(dx);
+    if (dist <= tr.v * tr.v / (2 * ACC)) tr.v = Math.max(4, tr.v - ACC * h);
+    else tr.v = Math.min(vmax, tr.v + ACC * h);
+    const step = tr.v * h;
+    if (step >= dist) { tr.x = tr.target; tr.v = 0; tr.pause = rnd(0.3, 0.8); }
+    else tr.x += dir * step;
+  }
+
+  function physStep(h, live) {
+    if (live) trolleyStep(h, curP.vtr);
+    const pin = rig.pin;
+    pin.px = pin.x; pin.py = pin.y; pin.x = trolley.x; pin.y = beamY + 9;
+    const ax = wind.acc + 6 * Math.sin(clock * 2.0944);
+    integ(rig.c1, ax, h, DAMP); integ(rig.c2, ax, h, DAMP); integ(rig.hook, ax, h, DAMP);
+    for (const l of hang) {
+      integ(l.n, ax, h, DAMP);
+      if (l.grow < 1) { l.grow = Math.min(1, l.grow + h / 0.2); l.len = 2 + 16 * l.grow; }
+    }
+    for (let it = 0; it < ITER; it++) {
+      con(pin, rig.c1, CSEG); con(rig.c1, rig.c2, CSEG); con(rig.c2, rig.hook, CSEG);
+      let up = rig.hook;
+      for (const l of hang) { con(up, l.n, l.len); up = l.n; }
+    }
+    if (falling.length) {
+      for (const f of falling) integ(f.n, wind.acc, h, DAMP_FREE);
+      for (let it = 0; it < 4; it++) for (const f of falling) if (f.down) con(f.n, f.down.n, LINK);
+      for (const f of falling) if (!f.dead) catchCheck(f, h);
+    }
+  }
+
+  // ---------- boats ----------
+  function deckY(b, tau) {
+    const dip = !tau && b.dip > 0 ? Math.round(2 * Math.sin(Math.PI * (1 - b.dip / 0.3))) : 0;
+    return yw - lanes[b.lane].off + Math.round(curP.bob * Math.sin((clock + (tau || 0)) * 2.856 + b.ph)) + dip;
+  }
+  const turnL = (b) => 12 + (b.dw + 6) / 2, turnR = (b) => W - 2 - (b.dw + 6) / 2;
+  function spawnBoat(i, P, inside) {
+    const dw = Math.round(P.dw), hull = dw + 6, other = lanes[1 - i].boat;
+    let flag = Math.floor(Math.random() * P.types);
+    for (let n = 0; n < 12 && other && flag === other.flag; n++) flag = Math.floor(Math.random() * P.types);
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const b = {
+      lane: i, dir, dw, cap: 3 + Math.floor(Math.random() * (P.capMax - 2)), cargo: [], flag, cross: 0, st: 'row', tp: 0,
+      ph: rnd(0, 6.28), dip: 0, allMatch: true, in: !!inside, lm: 1, wave: 0, gone: false, x: 0
+    };
+    b.x = inside ? (dir > 0 ? turnL(b) : turnR(b)) : (dir > 0 ? -hull / 2 - 1 : W + hull / 2 + 1);
+    return b;
+  }
+  function boatUpdate(b, dt, live) {
+    if (b.dip > 0) b.dip -= dt;
+    if (b.wave > 0) b.wave -= dt;
+    const v = curP.vb, hull = b.dw + 6, L = turnL(b), R = turnR(b);
+    if (b.st === 'turn') { b.tp -= dt; if (b.tp <= 0) { b.dir *= -1; b.st = 'row'; } return; }
+    if (b.st === 'leave') { b.x += b.dir * v * b.lm * dt; if (b.x < -hull || b.x > W + hull) b.gone = true; return; }
+    b.x += b.dir * v * dt;
+    if (!b.in) { if (b.x >= L && b.x <= R) b.in = true; return; }
+    if ((b.dir > 0 && b.x >= R) || (b.dir < 0 && b.x <= L)) {
+      b.x = b.dir > 0 ? R : L;
+      b.cross++;
+      if (b.cross >= CROSSINGS) {
+        b.st = 'leave'; b.lm = 1;
+        if (live && mode === 'play' && b.cargo.length === 0) {
+          loseRing(clamp(b.x, 40, W - 40), deckY(b) - 30, 'BOAT LEFT EMPTY');
+          snd(196, 0.3, 'square', 0.03);
+        }
+      } else { b.st = 'turn'; b.tp = 0.4; }
+    }
+  }
+  function boatXAt(b, t) {
+    const v = curP.vb;
+    if (b.st === 'leave') return b.x + b.dir * v * b.lm * t;
+    let dir = b.dir, x = b.x;
+    if (b.st === 'turn') { if (t <= b.tp) return x; t -= b.tp; dir = -dir; }
+    const L = turnL(b), R = turnR(b);
+    // step through the turns (each one pauses 0.4 s)
+    for (let i = 0; i < CROSSINGS && t > 0; i++) {
+      const edge = dir > 0 ? R : L, dist = (edge - x) * dir;
+      if (!b.in || dist < 0 || v * t <= dist) return x + dir * v * t;
+      t -= dist / v; x = edge;
+      if (t <= 0.4) return x;
+      t -= 0.4; dir = -dir;
+    }
+    return x;
+  }
+  function lanesUpdate(dt, live) {
+    for (let i = 0; i < 2; i++) {
+      const L = lanes[i];
+      if (i === 1 && (mode === 'title' || T < 90)) continue;
+      if (i === 1 && !lane1Announced && mode === 'play') {
+        lane1Announced = true;
+        floater('MORE BOATS!', W / 2, yw - 46, C.spark, true);
+        snd(220, 0.18, 'square', 0.035); later(200, () => snd(330, 0.25, 'square', 0.035));
+      }
+      if (!L.boat) { L.wait -= dt; if (L.wait <= 0) L.boat = spawnBoat(i, curP, false); continue; }
+      boatUpdate(L.boat, dt, live);
+      if (L.boat.gone) { L.boat = null; L.wait = 1.2; }
+    }
+  }
+
+  // ---------- loads: hooking on, opening, landing ----------
+  function pickType() {
+    const nt = curP.types, n = hist.length;
+    for (let i = 0; i < 20; i++) {
+      const t = Math.floor(Math.random() * nt);
+      if (n >= 3 && hist[n - 1] === t && hist[n - 2] === t && hist[n - 3] === t) continue;
+      return t;
+    }
+    return ((hist[n - 1] || 0) + 1) % nt;
+  }
+  function refill() { while (next.length < 3) { const t = pickType(); next.push(t); hist.push(t); if (hist.length > 8) hist.shift(); } }
+  function addLoad(quiet) {
+    refill();
+    const t = next.shift();
+    refill();
+    const h = rig.hook;
+    const n = nd(h.x, h.y + 2, IM_LOAD);
+    n.px = h.px; n.py = h.py + 2;
+    hang.unshift({ t, n, len: 2, grow: 0, ang: 0 });
+    autoClock = curP.tauto;
+    rackSlide = 1; pawlT = 0.12;
+    if (!quiet) snd(900 * Math.pow(2, (hang.length - 1) / 12), 0.025, 'square', 0.035);
+  }
+  function press() { pressing = true; holdClock = 0.25; }
+  function openHook() {
+    pressing = false;
+    if (emptyT > 0 || !hang.length) return;
+    const ch = { n: hang.length, left: hang.length, landed: 0, pts: 0, bx: W / 2, by: yw, done: false };
+    const fl = hang.map((l) => ({ t: l.t, n: l.n, ang: l.ang, up: null, down: null, ch, pb: 0, dead: false }));
+    fl.forEach((f, i) => { f.up = fl[i - 1] || null; f.down = fl[i + 1] || null; f.pb = centreOf(f).y + HH; });
+    falling.push(...fl); chains.push(ch);
+    hang = [];
+    emptyT = 0.6; didDrop = true;
+    const hx = rig.hook.x, hy = rig.hook.y + 3;
+    for (let i = 0; i < 4; i++) parts.push({ x: hx, y: hy, vx: (i < 2 ? -1 : 1) * rnd(30, 60), vy: rnd(-50, 10), life: 0.25, c: i % 2 ? C.white : C.spark, gr: 60 });
+    snd(330, 0.05, 'triangle', 0.07); later(50, () => snd(1400, 0.03, 'square', 0.03));
+    kit.buzz('light');
+  }
+  function kill(f) {
+    f.dead = true;
+    if (f.up) f.up.down = null;
+    if (f.down) f.down.up = null;
+    f.up = f.down = null;
+  }
+  function catchCheck(f, h) {
+    if (!f.cm && !f.up && !f.down) toCentre(f);
+    let c = centreOf(f), bot = c.y + HH;
+    const vy = (f.n.y - f.n.py) / h;
+    if (vy > 0) {
+      for (const L of lanes) {
+        const b = L.boat;
+        if (!b) continue;
+        const room = b.cargo.length < b.cap, d = deckY(b);
+        const top = room ? d : d - 1 - 8 * Math.ceil(b.cargo.length / 3);
+        if (f.pb < top + 3 && bot >= top) {
+          const dx = c.x - b.x, half = b.dw / 2;
+          if (Math.abs(dx) < half - 1) {
+            if (room) { land(f, b, d); return; }
+            bounce(f, h, -0.35, dx >= 0 ? 45 : -45, top - bot); break;
+          } else if (Math.abs(dx) < half + 3) { bounce(f, h, -0.3, dx >= 0 ? 30 : -30, top - bot); break; }
+        }
+      }
+    }
+    c = centreOf(f); f.pb = c.y + HH;
+    if (f.pb >= yw + 6) lose(f, c);
+    else if (f.n.y > H + 40) { kill(f); f.ch.left--; }
+  }
+  function bounce(f, h, ry, push, dy) {
+    const vx = (f.n.x - f.n.px) / h, vy = (f.n.y - f.n.py) / h;
+    f.n.y += dy;
+    setVel(f.n, vx + push, vy * ry, h);
+    snd(240, 0.05, 'triangle', 0.04);
+  }
+  function land(f, b, d) {
+    kill(f);
+    b.cargo.push(f.t); b.dip = 0.3;
+    f.ch.left--;
+    if (mode !== 'play') return;
+    const match = f.t === b.flag, pts = match ? 20 : 10;
+    if (!match) b.allMatch = false;
+    score += pts; scorePop = 0.12; landedN++;
+    f.ch.pts += pts; f.ch.landed++; f.ch.bx = b.x; f.ch.by = d;
+    floater('+' + pts, b.x + rnd(-6, 6), d - 18, LOADS[f.t].a, false);
+    snd(170, 0.08, 'triangle', 0.08);
+    if (match) { later(40, () => snd(660, 0.1, 'sine', 0.05)); sparkles.push({ x: Math.round(b.x + rnd(-8, 8)), y: d - 8, t: 0 }); }
+    if (b.cargo.length >= b.cap) boatFull(b, d);
+  }
+  function boatFull(b, d) {
+    score += 25; boatsFull++;
+    floater('FULL +25', b.x, d - 30, C.spark, false);
+    snd(220, 0.18, 'square', 0.04); later(190, () => snd(330, 0.25, 'square', 0.04));
+    if (b.allMatch) {
+      score += 75; b.wave = 2;
+      const gain = rings < 5;
+      rings = Math.min(5, rings + 1);
+      floater('FULL MANIFEST', b.x, d - 52, LOADS[b.flag].a, true);
+      floater(gain ? '+75  +1 RING' : '+75', b.x, d - 38, C.spark, false);
+      [784, 988, 1175].forEach((fq, i) => later(450 + i * 110, () => snd(fq, 0.12, 'triangle', 0.05)));
+      kit.buzz('medium');
+    }
+    // every second boat sent off full hands back a life ring
+    if (boatsFull % 2 === 0 && rings < 5) {
+      rings++;
+      floater('+1 RING', b.x, d - (b.allMatch ? 64 : 42), C.spark, false);
+      later(420, () => snd(988, 0.1, 'triangle', 0.045));
+    }
+    b.st = 'leave'; b.dir = b.x < W / 2 ? -1 : 1; b.lm = 2;
+  }
+  function lose(f, c) {
+    kill(f); f.ch.left--;
+    splash(c.x, 8);
+    snd(110, 0.15, 'sawtooth', 0.05); later(150, () => snd(80, 0.2, 'sine', 0.06));
+    loseRing(c.x, yw - 14, 'LOST');
+  }
+  function loseRing(x, y, label) {
+    if (mode !== 'play') return;
+    rings--; ringBlink = 0.9;
+    kit.buzz('medium'); shakeT = 0.22;
+    floater(label, x, y, C.spark, false);
+    if (rings <= 0) gameOver();
+  }
+  function soakCheck() {
+    if (!hang.length) return;
+    const l = hang[hang.length - 1], c = centreOf(l);
+    if (c.y + HH >= yw + 1) {
+      hang.pop();
+      splash(c.x, 9);
+      snd(110, 0.15, 'sawtooth', 0.05); later(150, () => snd(80, 0.2, 'sine', 0.06));
+      loseRing(c.x, yw - 14, 'SOAKED');
+    }
+  }
+  function resolveChains() {
+    for (const ch of chains) {
+      if (ch.done || ch.left > 0) continue;
+      ch.done = true;
+      if (mode === 'play' && ch.n >= 2 && ch.landed === ch.n) {
+        score += ch.pts * (ch.n - 1); scorePop = 0.2;
+        floater('x' + ch.n + '!', ch.bx, ch.by - 40, C.spark, true);
+        const notes = [523, 659, 784, 1047];
+        for (let i = 0; i < ch.n; i++) later(i * 90, () => snd(notes[Math.min(3, i)], 0.1, 'triangle', 0.05));
+      }
+    }
+    if (chains.some((c) => c.done)) chains = chains.filter((c) => !c.done);
+    if (falling.some((f) => f.dead)) falling = falling.filter((f) => !f.dead);
+  }
+
+  // ---------- effects ----------
+  function splash(x, n) {
+    for (let i = 0; i < n; i++) parts.push({ x, y: yw - 1, vx: rnd(-35, 35), vy: rnd(-110, -55), life: rnd(0.4, 0.7), c: i % 2 ? C.white : 'crest', gr: 300, sea: true });
+    foams.push({ x: Math.round(x), t: 0 }, { x: Math.round(x), t: -0.15 });
+  }
+  function floater(s, x, y, col, big) { floaters.push({ s, x, y, col, big: !!big, t: 0, life: big ? 1.3 : 0.8 }); }
+
+  function fxUpdate(dt) {
+    for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.gr * dt; p.life -= dt; if (p.sea && p.vy > 0 && p.y > yw) p.life = 0; }
+    parts = parts.filter((p) => p.life > 0);
+    for (const f of foams) f.t += dt;
+    foams = foams.filter((f) => f.t < 0.5);
+    for (const f of floaters) f.t += dt;
+    floaters = floaters.filter((f) => f.t < f.life);
+    for (const s of sparkles) s.t += dt;
+    sparkles = sparkles.filter((s) => s.t < 0.27);
+    for (const c of crests) { c.x += c.sp * dt; if (c.x < -2) c.x += W + 4; if (c.x > W + 2) c.x -= W + 4; }
+    if ((wind.tele || wind.on) && Math.random() < dt * 14) streaks.push({ x: wind.dir > 0 ? -6 : W + 6, y: Math.round(rnd(beamY + 8, yw - 16)), v: wind.dir * rnd(90, 150) });
+    for (const s of streaks) s.x += s.v * dt;
+    streaks = streaks.filter((s) => s.x > -10 && s.x < W + 10);
+    const squall = mode !== 'title' && phaseInfo().p === 4;
+    if (squall) while (rain.length < 46) rain.push({ x: rnd(0, W + 60), y: rnd(-40, yw) });
+    for (const r of rain) { r.x -= 40 * dt; r.y += 170 * dt; }
+    rain = rain.filter((r) => r.y < yw && r.x > -4);
+    for (const d of debris) {
+      d.vy += G * dt; d.x += d.vx * dt; d.y += d.vy * dt;
+      if (d.y + 9 >= yw && !d.gone) { d.gone = true; splash(d.x + 4, 6); snd(110 + Math.random() * 40, 0.1, 'sawtooth', 0.025); }
+    }
+    debris = debris.filter((d) => !d.gone);
+    shakeT = Math.max(0, shakeT - dt);
+    pawlT = Math.max(0, pawlT - dt);
+    rackSlide = Math.max(0, rackSlide - dt * 7);
+    ringBlink = Math.max(0, ringBlink - dt);
+    scorePop = Math.max(0, scorePop - dt);
+    if (signUpT >= 0) { signUpT += dt; if (signUpT > 0.4) signUpT = -1; }
+  }
+
+  function windUpdate(dt) {
+    const P = curP;
+    wind.next -= dt;
+    if (P.gust > 0 && !wind.on && !wind.tele && wind.next <= 1) {
+      wind.tele = true; wind.dir = Math.random() < 0.5 ? -1 : 1;
+      snd(70, 0.6, 'sine', 0.025);
+    }
+    if (wind.tele && wind.next <= 0) { wind.tele = false; wind.on = true; wind.u = 0; wind.peak = P.gust; }
+    if (wind.on) {
+      wind.u += dt / 1.8;
+      wind.acc = wind.dir * wind.peak * Math.sin(Math.PI * Math.min(1, wind.u));
+      if (wind.u >= 1) { wind.on = false; wind.acc = 0; wind.next = rnd(P.gap[0], P.gap[1]); }
+    }
+  }
+
+  function crewUpdate(dt) {
+    if (emptyT > 0) {
+      emptyT -= dt;
+      if (emptyT <= 0) { emptyT = 0; addLoad(false); if (pressing) holdClock = 0.4; }
+    } else if (pressing) {
+      holdClock -= dt;
+      if (holdClock <= 0) { addLoad(false); holdClock += 0.4; didHold = true; }
+    } else {
+      autoClock -= dt;
+      if (autoClock <= 0) addLoad(false);
+    }
+  }
+
+  // ---------- demo autopilot ----------
+  function setHold(on) { if (on && !pressing) press(); else if (!on && pressing) pressing = false; }
+  // The demo looks ahead by running the same falling-chain physics on a copy of the chain,
+  // then counts how many loads would come down inside the boat's deck opening.
+  // wind the demo expects tau seconds from now (a gust that has been telegraphed is known)
+  function windAt(tau) {
+    if (wind.on) { const u = wind.u + tau / 1.8; return u < 1 ? wind.dir * wind.peak * Math.sin(Math.PI * u) : 0; }
+    if (wind.tele && tau > wind.next) { const u = (tau - wind.next) / 1.8; return u < 1 ? wind.dir * curP.gust * Math.sin(Math.PI * u) : 0; }
+    return 0;
+  }
+  // The demo looks ahead by running the same falling-chain physics on a copy of the chain and
+  // checking every deck it would meet on the way down. Returns how many loads would land.
+  function aimCount(margin) {
+    const ns = hang.map((l) => ({ x: l.n.x, y: l.n.y, px: l.n.px, py: l.n.py, im: 1, t: l.t, done: false, lane: 0 }));
+    const room = lanes.map((L) => (L.boat ? L.boat.cap - L.boat.cargo.length : 0)), per = [0, 0];
+    let ok = 0, left = ns.length, steps = 0;
+    while (left > 0 && steps < 400) {
+      steps++;
+      const tau = steps * SUB, wa = windAt(tau);
+      for (const n of ns) if (!n.done) integ(n, wa, SUB, DAMP_FREE);
+      for (let it = 0; it < 4; it++) for (let i = 0; i + 1 < ns.length; i++) if (!ns[i].done && !ns[i + 1].done) con(ns[i], ns[i + 1], LINK);
+      for (let i = 0; i < ns.length; i++) {
+        const n = ns[i];
+        if (n.done) continue;
+        const up = i > 0 && !ns[i - 1].done ? ns[i - 1] : null, dn = i + 1 < ns.length && !ns[i + 1].done ? ns[i + 1] : null;
+        const ang = up ? Math.atan2(-(n.x - up.x), n.y - up.y) : dn ? Math.atan2(-(dn.x - n.x), dn.y - n.y) : 0;
+        const s = SPR[n.t], r = rotv(s.cx, s.cy, ang), cx = n.x + r.x, bot = n.y + r.y + HH;
+        while (n.lane < 2) {
+          const b = lanes[n.lane].boat;
+          if (b && bot < deckY(b, tau)) break;
+          if (!b && bot < yw - lanes[n.lane].off) break;
+          n.lane++;
+          if (!b) continue;
+          const dx = Math.abs(cx - boatXAt(b, tau)), half = b.dw / 2;
+          if (dx <= half - margin && room[b.lane] > 0) { room[b.lane]--; per[b.lane]++; ok++; n.done = true; left--; break; }
+          if (dx < half + 5) { n.done = true; left--; break; }
+        }
+        if (!n.done && bot >= yw + 6) { n.done = true; left--; }
+      }
+    }
+    return { ok, per };
+  }
+  function demoStep() {
+    if (emptyT > 0 || !hang.length || falling.length) { setHold(false); return; }
+    const n = hang.length, pool = hang.map((l) => l.t).concat(next);
+    let best = null, bs = 1e9;
+    for (const L of lanes) {
+      const b = L.boat;
+      if (!b || b.st === 'leave' || b.cargo.length >= b.cap || b.x < -8 || b.x > W + 8) continue;
+      const m = pool.filter((t) => t === b.flag).length;
+      const s = Math.abs(boatXAt(b, 1.1) - trolley.x) - m * 10 - (b.cap - b.cargo.length >= n ? 40 : 0) - (!b.cargo.length && b.cross >= CROSSINGS - 1 ? 70 : 0);
+      if (s < bs) { bs = s; best = b; }
+    }
+    if (!best) { setHold(false); return; }
+    // leave a spare space when the boat is roomy: the crew keeps hooking on while we wait to aim
+    const r = best.cap - best.cargo.length, want = Math.min(r >= 3 ? r - 1 : r, 3);
+    const bottom = centreOf(hang[n - 1]).y + HH;
+    if (n < want && bottom < yw - 40) { setHold(true); return; }
+    setHold(false);
+    const urgent = bottom > yw - 40;
+    // a gust that has not been telegraphed yet could start mid-fall: hold off unless pressed
+    if (!urgent && !wind.on && !wind.tele && curP.gust > 0 && wind.next < 2.6) return;
+    // weigh it like a careful operator: every load that misses costs a ring, and so does a boat
+    // that rows away empty, so a drop that saves an empty boat may give up one load
+    const res = aimCount(urgent ? 2 : 5);
+    let save = 0;
+    lanes.forEach((L, i) => { const b = L.boat; if (b && !b.cargo.length && b.cross >= CROSSINGS - 1 && b.st !== 'leave' && res.per[i] > 0) save++; });
+    // loads beyond the room on the water are lost whatever we do, so they do not count against a drop
+    const roomAll = lanes.reduce((a, L) => a + (L.boat && L.boat.st !== 'leave' ? L.boat.cap - L.boat.cargo.length : 0), 0);
+    const miss = Math.min(n, roomAll) - res.ok;
+    if (res.ok > 0 && miss - save <= (urgent ? 1 : 0)) openHook();
+  }
+
+  // ---------- flow ----------
+  function signX(i) { const total = 9 * 9 + 8 * 2; return Math.round((W - total) / 2) + i * 11; }
+  function startGame() {
+    if (mode === 'title') {
+      for (let i = 0; i < 9; i++) {
+        const sway = Math.round(1.6 * Math.sin(clock * 1.7 + i * 0.75));
+        debris.push({ img: SIGNS[i], x: signX(i) + sway, y: beamY + 5 + SIGN_CAB[i], vx: rnd(-14, 14), vy: rnd(-50, -15) });
+      }
+      snd(330, 0.05, 'triangle', 0.07); later(50, () => snd(1400, 0.03, 'square', 0.03));
+    }
+    if (mode === 'over') signUpT = 0;
+    mode = 'play'; T = 0; score = 0; rings = 5; landedN = 0; boatsFull = 0;
+    didDrop = false; didHold = false; pressing = false; activePointer = null; emptyT = 0; lane1Announced = false;
+    falling = []; chains = []; rain = [];
+    Object.assign(wind, { acc: 0, next: 32, tele: false, on: false, u: 0 });
+    curP = params(0);
+    trolley.v = 0; trolley.pause = 0.6; trolley.target = trolley.x;
+    hang = [];
+    addLoad(true);
+    autoClock = curP.tauto;
+    lanes[1].boat = null; lanes[1].wait = 0;
+    const b = lanes[0].boat;
+    if (b && b.st === 'row' && b.in) { b.cargo = []; b.cross = 0; b.allMatch = true; b.dw = Math.round(curP.dw); }
+    else { lanes[0].boat = spawnBoat(0, curP, true); }
+    kit.buzz('light');
+  }
+  function gameOver() {
+    mode = 'over'; overT = 0; pressing = false; activePointer = null;
+    const nb = kit.saveBest(score);
+    best = kit.best();
+    lastOver = { score, best, newBest: nb, landed: landedN, boats: boatsFull };
+    kit.set('played', true);
+    kit.buzz('heavy'); shakeT = 0.35;
+    snd(196, 0.2, 'square', 0.04); later(200, () => snd(147, 0.35, 'square', 0.04));
+  }
+  function initTitle() {
+    trolley.x = trolley.target = W - 22; trolley.pause = 0;
+    hang = []; refill();
+    resetRig();
+    addLoad(true);
+    hang[0].len = LINK; hang[0].grow = 1;
+    lanes[0].boat = spawnBoat(0, curP, true);
+  }
+
+  // ---------- update ----------
+  function update(dt) {
+    clock += dt;
+    fxUpdate(dt);
+    if (mode === 'paused') return;
+    const live = mode === 'play';
+    if (live) {
+      T += dt;
+      curP = params(T);
+      if (firstRun && T > 15) kit.set('played', true);
+      windUpdate(dt);
+    } else if (mode === 'over') {
+      overT += dt;
+      wind.acc *= Math.max(0, 1 - dt * 2); wind.tele = false; wind.on = false;
+    }
+    lanesUpdate(dt, live);
+    if (live) crewUpdate(dt);
+    physAcc += dt;
+    while (physAcc >= SUB) { physAcc -= SUB; physStep(SUB, live); }
+    if (live && demo) demoStep();
+    let up = rig.hook;
+    for (const l of hang) { l.ang = Math.atan2(-(l.n.x - up.x), l.n.y - up.y); up = l.n; }
+    for (const f of falling) {
+      if (f.up) f.ang = Math.atan2(-(f.n.x - f.up.n.x), f.n.y - f.up.n.y);
+      else if (f.down) f.ang = Math.atan2(-(f.down.n.x - f.n.x), f.down.n.y - f.n.y);
+      else { if (!f.cm) toCentre(f); f.ang += ((f.n.x - f.n.px) / SUB) * 0.05 * dt; }
+    }
+    if (live) soakCheck();
+    resolveChains();
+  }
+
+  // ---------- render ----------
+  function drawCrests(pal) {
+    g.fillStyle = pal.sea[2];
+    for (const c of crests) g.fillRect(Math.floor(c.x), c.y, 2, 1);
+    const amp = Math.min(1, curP.bob / 2);
+    const sh = (clock * 5) % 10;
+    for (let i = 0, x = -sh; x < W; i++, x += 10) {
+      const dy = Math.sin(clock * 2.856 + i * 1.3) * amp > 0.5 ? -1 : 0;
+      g.fillRect(Math.floor(x), yw + dy, 3, 1);
+    }
+  }
+  function drawRig() {
+    const { pin, c1, c2, hook } = rig;
+    line(pin.x, pin.y, c1.x, c1.y, C.cable); line(c1.x, c1.y, c2.x, c2.y, C.cable); line(c2.x, c2.y, hook.x, hook.y, C.cable);
+    g.drawImage(emptyT > 0 ? HOOK_O : HOOK_C, Math.floor(hook.x) - 2, Math.floor(hook.y));
+    let ux = hook.x, uy = hook.y + 5;
+    for (const l of hang) {
+      line(ux, uy, l.n.x, l.n.y - 1, C.iron, true);
+      drawLoad(l.t, l.n.x, l.n.y, l.ang);
+      const b = bottomOf(l); ux = b.x; uy = b.y;
+    }
+  }
+  function drawFalling() {
+    for (const f of falling) if (f.down) { const b = bottomOf(f); line(b.x, b.y, f.down.n.x, f.down.n.y - 1, C.iron, true); }
+    for (const f of falling) drawLoad(f.t, f.n.x, f.n.y, f.ang, f.cm);
+  }
+  function drawTrolley() {
+    const x = Math.floor(trolley.x), y = beamY + 5;
+    rect(x - 3, beamY + 3, 2, 2, C.iron); rect(x + 2, beamY + 3, 2, 2, C.iron);
+    rect(x - 4, y, 9, 4, C.o); rect(x - 3, y + 1, 7, 2, C.iron);
+    rect(x + 2, y + 1, 1, 1, pawlT > 0 ? C.spark : C.o);
+    if (mode === 'title') return;
+    // NEXT rack: the next three loads the crew will hook on
+    const side = x < W - 34 ? 1 : -1, rx = side > 0 ? x + 7 : x - 24, sl = Math.round(rackSlide * 6);
+    rect(rx - 1, beamY + 5, 1, 7, C.iron); rect(rx + 17, beamY + 5, 1, 7, C.iron);
+    rect(rx - 1, beamY + 11, 19, 1, C.o);
+    for (let i = 0; i < 3; i++) {
+      const t = next[i];
+      if (t === undefined) continue;
+      const ix = side > 0 ? rx + i * 6 + sl : rx + 12 - i * 6 - sl;
+      if (ix < rx - 1 || ix > rx + 13) continue;
+      g.drawImage(SPR[t].mini, ix, beamY + 6);
+    }
+  }
+  function drawBoat(b, pal) {
+    const hull = b.dw + 6, d = deckY(b), x0 = Math.round(b.x - hull / 2), x1 = x0 + hull - 1, cx = Math.round(b.x);
+    // reflection
+    g.fillStyle = pal.sea[2];
+    for (let x = x0 + 3; x < x1 - 2; x += 2) g.fillRect(x, yw + 3 + (lanes[b.lane].off === 2 ? 4 : 0), 1, 1);
+    // mast and pennant at the stern
+    const stern = b.dir > 0 ? x0 + 2 : x1 - 2, bow = b.dir > 0 ? x1 - 4 : x0 + 3;
+    rect(stern, d - 12, 1, 12, C.wd);
+    const pd = (wind.tele || wind.on) ? wind.dir : -b.dir;
+    const fl = Math.floor(clock * (b.wave > 0 ? 12 : 4) + b.ph) % 2;
+    const fc = LOADS[b.flag].a;
+    const pen = (row, len) => { rect(pd > 0 ? stern + 1 : stern - len, d - 12 + row, len, 1, fc); };
+    pen(0, fl ? 5 : 4); pen(1, fl ? 3 : 4); pen(2, fl ? 1 : 2);
+    if (b.wave > 0 && fl) rect(pd > 0 ? stern + 6 : stern - 6, d - 13, 1, 1, C.spark);
+    // cargo stacked on deck, rows of three
+    const offs = [0, -8, 8];
+    for (let i = 0; i < b.cargo.length; i++) {
+      const row = Math.floor(i / 3), s = SPR[b.cargo[i]];
+      g.drawImage(s.base, Math.round(b.x + offs[i % 3] - s.w / 2), d + 3 - s.h - row * 8);
+    }
+    // rower
+    const of = Math.floor(clock / 0.6 + b.ph) % 2;
+    rect(bow, d - 5, 2, 1, C.o); rect(bow, d - 4, 2, 1, C.plank); rect(bow, d - 3, 2, 2, C.oil);
+    line(bow + (b.dir > 0 ? 1 : 0), d - 2, bow + (b.dir > 0 ? 1 : 0) + (of ? 4 : -3) * b.dir, Math.max(d + 4, yw + 1), C.wd);
+    // hull
+    rect(x0, d - 2, 1, 2, C.o); rect(x1, d - 2, 1, 2, C.o);
+    rect(x0, d, hull, 1, C.o);
+    for (let r = 1; r <= 6; r++) {
+      const ins = r >= 5 ? r - 4 : 0;
+      rect(x0 + ins, d + r, 1, 1, C.o); rect(x1 - ins, d + r, 1, 1, C.o);
+      rect(x0 + ins + 1, d + r, hull - 2 - 2 * ins, 1, r === 3 || r === 4 ? C.red : C.plank);
+    }
+    rect(x0 + 3, d + 7, hull - 6, 1, C.o);
+    // room pips
+    const pw = b.cap * 5 - 1, px0 = cx - Math.floor(pw / 2);
+    for (let i = 0; i < b.cap; i++) {
+      const px = px0 + i * 5;
+      rect(px, d + 2, 4, 4, C.o);
+      rect(px + 1, d + 3, 2, 2, i < b.cargo.length ? LOADS[b.cargo[i]].a : C.plank);
+    }
+  }
+  // the front boat sits in the water: cover only its keel, never the room pips
+  function waterOver(b, pal) {
+    const hull = b.dw + 6, x0 = Math.round(b.x - hull / 2), y0 = Math.max(yw + 2, deckY(b) + 6);
+    if (y0 >= yw + 9) return;
+    rect(x0 - 1, y0, hull + 2, yw + 9 - y0, pal.sea[0]);
+    g.fillStyle = pal.sea[2];
+    for (let x = x0 - 1; x < x0 + hull + 1; x += 3) g.fillRect(x, y0, 2, 1);
+  }
+  function drawSigns() {
+    for (let i = 0; i < 9; i++) {
+      const sway = Math.round(1.6 * Math.sin(clock * 1.7 + i * 0.75)), sx = signX(i), top = beamY + 5 + SIGN_CAB[i];
+      line(sx + 4, beamY + 5, sx + 4 + sway, top - 1, C.cable);
+      g.drawImage(SIGNS[i], sx + sway, top);
+    }
+  }
+  function drawParts(pal) {
+    for (const p of parts) rect(Math.floor(p.x), Math.floor(p.y), 1, 1, p.c === 'crest' ? pal.sea[2] : p.c);
+    g.fillStyle = C.plank;
+    for (const f of foams) {
+      if (f.t < 0) continue;
+      const r = Math.round(2 + 10 * f.t / 0.5);
+      g.fillRect(f.x - r - 2, yw, 2, 1); g.fillRect(f.x + r, yw, 2, 1);
+    }
+    for (const s of sparkles) {
+      const fr = Math.floor(s.t / 0.09);
+      g.fillStyle = C.spark;
+      if (fr === 0) g.fillRect(s.x, s.y, 1, 1);
+      else if (fr === 1) { g.fillRect(s.x - 1, s.y, 3, 1); g.fillRect(s.x, s.y - 1, 1, 3); }
+      else { g.fillRect(s.x - 2, s.y, 1, 1); g.fillRect(s.x + 2, s.y, 1, 1); g.fillRect(s.x, s.y - 2, 1, 1); g.fillRect(s.x, s.y + 2, 1, 1); }
+    }
+  }
+  function drawWeather() {
+    g.fillStyle = C.white;
+    for (const s of streaks) g.fillRect(Math.floor(s.x), s.y, 6, 1);
+    g.fillStyle = C.rain;
+    for (const r of rain) { const x = Math.floor(r.x), y = Math.floor(r.y); g.fillRect(x, y, 1, 1); g.fillRect(x, y + 1, 1, 1); g.fillRect(x - 1, y + 2, 1, 1); }
+  }
+  function drawFloaters() {
+    for (const f of floaters) {
+      if (f.life - f.t < 0.22 && Math.floor(f.t * 20) % 2) continue;
+      const c = textCanvas(f.s, f.big, f.big ? 2 : 1, f.col, C.o);
+      const x = clamp(f.x, c.width / 2 + 1, W - c.width / 2 - 1);
+      const y = f.y - (f.big ? 8 : 12) * Math.min(1, f.t / (f.life * 0.7));
+      g.drawImage(c, Math.round(x - c.width / 2), Math.round(y));
+    }
+  }
+  function hud(pal) {
+    if (mode === 'title') return;
+    const sh = pal.sky[1];
+    text(String(score), W / 2, safeTop + 2 - (scorePop > 0 ? 1 : 0), { big: 1, sc: 2, col: C.o, sh });
+    text('BEST ' + Math.max(best, score), W / 2, safeTop + 19, { col: C.o, sh });
+    for (let i = 0; i < 5; i++) {
+      const lost = i >= rings;
+      if (lost && i === rings && ringBlink > 0 && Math.floor(ringBlink * 10) % 2) { g.drawImage(RING, W - 4 - (5 - i) * 8, safeTop + 3); continue; }
+      g.drawImage(lost ? RING_OFF : RING, W - 4 - (5 - i) * 8, safeTop + 3);
+    }
+    if (mode === 'play') g.drawImage(PAUSE, pauseX, safeTop + 3);
+  }
+  function panel(x, y, w, h) { rect(x, y, w, h, C.o); rect(x + 1, y + 1, w - 2, h - 2, C.plank); }
+  function drawHint(pal) {
+    if (mode !== 'play' || !firstRun) return;
+    let s = null;
+    if (!didDrop && T < 20) s = 'TAP TO OPEN THE HOOK';
+    else if (didDrop && !didHold && T < 26) s = 'HOLD TO HOOK ON MORE';
+    if (!s || Math.floor(clock * 2.5) % 5 === 4) return;
+    const w = s.length * 4 + 7, y = beamY + 74;
+    panel(Math.round((W - w) / 2), y, w, 11);
+    text(s, W / 2, y + 3, { col: C.o });
+  }
+  function drawTitle(pal) {
+    text('SWING THE CARGO. FILL EVERY BOAT.', W / 2, beamY + 34, { col: C.o, sh: pal.sky[1] });
+    const lines = [];
+    RULES.forEach((r, i) => wrap(r, W - 26).forEach((ln, j) => lines.push({ s: ln, first: j === 0, i })));
+    const pw = W - 12, ph = lines.length * 8 + 7, px = 6;
+    // sit the card in the middle of the open sky, with the ring note under it
+    const top = beamY + 62, bot = yw - 18, py = Math.max(top, Math.round((top + bot - ph - 12) / 2));
+    panel(px, py, pw, ph);
+    const bullets = [LOADS[0].a, LOADS[1].a, LOADS[2].a, LOADS[3].a, C.red];
+    lines.forEach((ln, i) => {
+      if (ln.first) rect(px + 4, py + 5 + i * 8, 3, 3, bullets[ln.i]);
+      text(ln.s, px + 10, py + 4 + i * 8, { col: C.o, al: 'l' });
+    });
+    const ringNote = wrap('EVERY SECOND FULL BOAT GIVES A RING BACK.', W - 16);
+    ringNote.forEach((ln, i) => text(ln, W / 2, py + ph + 6 + i * 7, { col: C.o, sh: pal.sky[1] }));
+    if (clock < 0.6 || Math.floor(clock * 2) % 3 !== 2) text('TAP TO START', W / 2, yw + 22, { big: 1, sc: 1, col: C.spark, sh: C.o });
+    if (best > 0) text('BEST ' + best, W / 2, yw + 34, { col: C.spark, sh: C.o });
+  }
+  function drawOverSign() {
+    const o = lastOver;
+    if (!o) return;
+    const w = Math.min(W - 10, 150), h = 90, ty = beamY + 30;
+    let y;
+    if (mode === 'over') y = Math.round(ty - (1 - easeOutBack(Math.min(1, overT / 0.5))) * (ty + h));
+    else if (signUpT >= 0) y = Math.round(ty - Math.pow(signUpT / 0.4, 2) * (ty + h + 10));
+    else return;
+    const t = overT, sw = mode === 'over' && t > 0.4 ? Math.round(5 * Math.exp(-3 * (t - 0.4)) * Math.sin((t - 0.4) * 8)) : 0;
+    const bx = Math.round((W - w) / 2), x = bx + sw;
+    for (const ax of [bx + 14, bx + w - 15]) {
+      line(ax, beamY + 5, ax + sw, y - 2, C.cable);
+      rect(ax + sw - 1, y - 2, 3, 1, C.iron);
+    }
+    rect(x, y, w, h, C.o); rect(x + 1, y + 1, w - 2, h - 2, C.wm); rect(x + 1, y + 1, w - 2, 1, C.wl); rect(x + 1, y + h - 2, w - 2, 1, C.wd);
+    rect(x + 3, y + 3, w - 6, h - 7, C.o); rect(x + 4, y + 4, w - 8, h - 9, C.plank);
+    const cx = x + w / 2;
+    text('QUAY CLOSED', cx, y + 8, { big: 1, sc: 2, col: C.red, sh: C.o });
+    text(String(o.score), cx, y + 27, { big: 1, sc: 3, col: C.o });
+    text(o.newBest ? 'NEW BEST!' : 'BEST ' + o.best, cx, y + 52, { col: o.newBest ? C.red : C.o });
+    text('LANDED ' + o.landed + '   BOATS FILLED ' + o.boats, cx, y + 61, { col: C.st2 });
+    if (mode === 'over' && t > 0.5 && Math.floor(t * 2.5) % 3 !== 2) text('TAP TO GO AGAIN', cx, y + 74, { col: C.o });
+  }
+  function render() {
+    if (!ready) return;
+    const pal = curPal(), pi = phaseInfo();
+    bgUpdate();
+    g.drawImage(bgC, 0, 0);
+    drawWeather();
+    drawCrests(pal);
+    g.drawImage(stC, 0, 0);
+    rect(12, beamY + 33, 2, 2, pi.p >= 3 ? C.lamp : C.iron);
+    if (mode === 'title') drawSigns();
+    for (const d of debris) g.drawImage(d.img, Math.round(d.x), Math.round(d.y));
+    drawRig();
+    if (lanes[0].boat) drawBoat(lanes[0].boat, pal);
+    drawFalling();
+    if (lanes[1].boat) { drawBoat(lanes[1].boat, pal); waterOver(lanes[1].boat, pal); }
+    // boats row out from behind the quay pillar
+    g.drawImage(stC, 0, yw - 24, 11, 30, 0, yw - 24, 11, 30);
+    drawTrolley();
+    drawParts(pal);
+    drawFloaters();
+    hud(pal);
+    drawHint(pal);
+    if (mode === 'title') drawTitle(pal);
+    drawOverSign();
+    if (mode === 'paused') {
+      const w = 100, h = 34, x = Math.round((W - w) / 2), y = Math.round(yw / 2 - 10);
+      panel(x, y, w, h);
+      text('PAUSED', W / 2, y + 6, { big: 1, sc: 2, col: C.o });
+      text('TAP TO CARRY ON', W / 2, y + 24, { col: C.st2 });
+    }
+    if (demo && pressing && mode === 'play') {
+      ringPx(Math.round(W / 2), H - 26, 6, C.spark);
+      ringPx(Math.round(W / 2), H - 26, 3 + (pawlT > 0 ? 1 : 0), C.spark);
+    }
+    // blit with integer scale, no smoothing
+    const sc = screen;
+    sc.setTransform(1, 0, 0, 1, 0, 0);
+    sc.imageSmoothingEnabled = false;
+    let ox = 0, oy = 0;
+    if (shakeT > 0) { ox = Math.round(rnd(-1, 1)); oy = Math.round(rnd(-1, 1)); }
+    if (ox || oy) { sc.fillStyle = pal.sea[1]; sc.fillRect(0, 0, cv.width, cv.height); }
+    sc.drawImage(off, ox * k, oy * k, W * k, H * k);
+  }
+
+  // ---------- input ----------
+  function hitPause(cx, cy) {
+    const s = k / dpr;
+    return cx >= pauseX * s - 10 && cx <= (pauseX + 7) * s + 14 && cy <= (safeTop + 14) * s;
+  }
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (activePointer !== null && e.pointerId !== activePointer) return;
+    if (mode === 'title') { startGame(); return; }
+    if (mode === 'over') { if (overT > 0.5) startGame(); return; }
+    if (mode === 'paused') { mode = 'play'; return; }
+    if (hitPause(e.clientX, e.clientY)) { mode = 'paused'; pressing = false; activePointer = null; snd(600, 0.04, 'triangle', 0.04); return; }
+    if (demo) return;
+    activePointer = e.pointerId;
+    press();
+  });
+  const up = (e) => {
+    if (activePointer === null || e.pointerId !== activePointer) return;
+    activePointer = null;
+    if (mode !== 'play' || demo) { pressing = false; return; }
+    if (pressing) { pressing = false; if (emptyT <= 0 && hang.length) openHook(); }
+  };
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', () => { activePointer = null; pressing = false; });
+  kit.onPause(() => { if (mode === 'play') { mode = 'paused'; pressing = false; activePointer = null; } });
+
+  // ---------- boot ----------
+  screen = kit.fitCanvas(cv, layout);
+  ready = true;
+  initTitle();
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // test hook used by scripts/playtest.mjs and scripts/shoot.mjs
+  window.__game = {
+    state: () => ({ mode, score }),
+    demo: (on) => { demo = !!on; if (!demo) pressing = false; },
+    sim: (sec) => { for (let i = 0; i < sec * 60 && mode === 'play'; i++) update(1 / 60); return { mode, score, t: Math.round(T), rings, landed: landedN, boats: boatsFull }; },
+    dbg: () => ({ t: Math.round(T), rings, hang: hang.length, falling: falling.length, W, H, k, yw, beamY })
+  };
+})();
+</script>
+</body>
+</html>

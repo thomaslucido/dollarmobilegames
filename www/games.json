@@ -190,5 +190,15 @@
     "added": "2026-12-14",
     "accent": "#e05a7a",
     "status": "built"
+  },
+  {
+    "slug": "quayswing",
+    "name": "Quayswing",
+    "tagline": "Swing the cargo. Open the hook. Fill every boat.",
+    "genre": "crane-hook cargo release physics",
+    "bundleId": "com.thomaslucido.quayswing",
+    "added": "2026-12-19",
+    "accent": "#1f7a8c",
+    "status": "built"
   }
 ]
