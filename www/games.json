@@ -200,5 +200,15 @@
     "added": "2026-12-19",
     "accent": "#1f7a8c",
     "status": "built"
+  },
+  {
+    "slug": "tuskwhisker",
+    "name": "Tuskwhisker",
+    "tagline": "One small mouse. One ballroom of nervous elephants.",
+    "genre": "turn-based elephant stampede tactics",
+    "bundleId": "com.thomaslucido.tuskwhisker",
+    "added": "2026-12-21",
+    "accent": "#a3195b",
+    "status": "built"
   }
 ]

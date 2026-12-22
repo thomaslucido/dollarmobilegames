@@ -188,5 +188,15 @@
     "slug": "quayswing",
     "status": "built",
     "why": "QA PASS after 1 fix round (difficulty retuned so a new player gets roughly 2.5 to 3+ minutes). Physics release is new for the studio, and so is the pixel-art harbour look. The orchestrator sent the first concept (swipe to cut ropes) back once because Cut the Rope Remastered is in the chart snapshot; the verb became tap/hold-release of a crane hook."
+  },
+  {
+    "date": "2026-12-21",
+    "trend": "short turn-based grid tactics",
+    "evidence": "Weak: single 2026-12-03 snapshot, no movement measurable. Turn-based thinking games are well represented in US top paid Games (Balatro #7, Slay the Spire #13, Shattered Pixel Dungeon #48, Baba Is You #92).",
+    "concept": "A mouse in an Art Deco hotel ballroom has no attack: any elephant it steps beside bolts straight away. Aim elephants out of the doors or into each other so the panic passes on, and bowl over the peacock stewards who take one step for each of yours. Lose three cheeses and the run ends.",
+    "name": "Tuskwhisker",
+    "slug": "tuskwhisker",
+    "status": "built",
+    "why": "First turn-based tactics game and first Art Deco look in the studio. QA found no code bugs; its one blocker was store copy that oversold the chain, fixed by the orchestrator. Orchestrator also used the shorter-run peacock tuning because simulated good runs were about 19 minutes; now roughly 10."
   }
 ]

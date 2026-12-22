@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Tuskwhisker</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#a3195b;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;touch-action:none}
+  #safe{position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;padding-top:var(--safe-top,0px);padding-bottom:var(--safe-bottom,0px)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas><div id="safe"></div>
+<script src="../../shared/game-kit.js"></script>
+<script src="rules.js"></script>
+<script src="art.js"></script>
+<script>
+(function () {
+  const kit = GameKit.init({ slug: 'tuskwhisker', backColor: '#fffaf0' });
+  const R = window.Rules, A = window.Art, C = A.C;
+  const cv = document.getElementById('c');
+  const TAU = Math.PI * 2, FONT = '"Avenir Next Condensed","Avenir Next","Gill Sans",Carlito,sans-serif';
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v)), lerp = (a, b, t) => a + (b - a) * t;
+  const out = (t) => 1 - (1 - t) * (1 - t), inOut = (t) => t * t * (3 - 2 * t), back = (t) => 1 + 2.7 * Math.pow(t - 1, 3) + 1.7 * Math.pow(t - 1, 2);
+  const commas = (n) => String(n).replace(/\B(?=(\d{3})+$)/g, ',');
+  const hasBack = !!document.getElementById('gk-back');
+
+  /* ================= state ================= */
+  let mode = 'title', clock = 0, modeT = 0;
+  let S = null;                                   // the rules state
+  let shownScore = 0, shownLives = 3, shownLeft = 0, bestStep = 0, bestBefore = 0, newBest = false;
+  let turn = null, buffered = null, lift = null, danger = [], over = null;
+  const V = { mouse: null, els: new Map(), birds: new Map() };
+  let fx = [], shake = { x: 0, y: 0, t: 0 }, doorGlow = {}, needle = 0, scorePop = 0;
+  let press = null, preview = null;
+  let caption = null, hint = null;
+  const seen = new Set(kit.get('hints', []) || []);
+
+  /* ================= layout ================= */
+  let W = 0, H = 0, dpr = 1, ST = 0, SB = 0, cell = 50, ox = 0, oy = 0, ctx = null, bg = null, bgKey = '', L = {};
+  function layout(s) {
+    W = s.w; H = s.h; dpr = s.dpr;
+    const cs = getComputedStyle(document.getElementById('safe')); ST = parseFloat(cs.paddingTop) || 0; SB = parseFloat(cs.paddingBottom) || 0;
+    cell = Math.max(24, Math.floor(Math.min((W - 36) / 7, (H - ST - SB - 250) / 9)));
+    const extra = Math.max(0, H - ST - SB - 250 - cell * 9);
+    L.hud = ST + 64; L.wall = 18; L.deep = 18 + Math.min(12, extra * 0.1);
+    L.dialZone = 60 + extra * 0.18; oy = Math.round(L.hud + L.dialZone + L.deep + extra * 0.12); ox = Math.round((W - cell * 7) / 2);
+    L.dialY = oy - L.deep - 11; L.dialR = Math.min(W * 0.17, L.dialZone - 15);
+    L.bottom = oy + cell * 9; L.capY = L.bottom + L.deep + 24;
+    L.pauseX = hasBack ? 60 : 12; L.pauseY = ST + 10;
+    bgKey = '';
+  }
+  const px = (x) => ox + (x + 0.5) * cell, py = (y) => oy + (y + 0.5) * cell;
+  const themes = [[C.wall, C.scallop], [C.plum, '#48206e'], [C.deep, '#0b5e55']];
+  const theme = (n) => themes[(n - 1) % 3];
+
+  function text(s, x, y, size, col, align, weight) {
+    ctx.font = `${weight || 600} ${size}px ${FONT}`; ctx.textAlign = align || 'center'; ctx.textBaseline = 'alphabetic'; ctx.fillStyle = col || C.cream; ctx.fillText(s, x, y);
+  }
+  function fitText(s, x, y, size, max, col, align) { ctx.font = `600 ${size}px ${FONT}`; const w = ctx.measureText(s).width; text(s, x, y, w > max ? Math.max(12, size * max / w) : size, col, align); }
+
+  /* the still parts of a floor are painted once, off screen */
+  function paintRoom(n) {
+    const key = [W, H, dpr, n, ST].join(); if (bgKey === key) return; bgKey = key;
+    bg = bg || document.createElement('canvas'); if (bg.width !== cv.width || bg.height !== cv.height) { bg.width = cv.width; bg.height = cv.height; }
+    const g = bg.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const [ground, pattern] = theme(n), f = R.spec(n), bw = cell * 7, bh = cell * 9;
+    g.fillStyle = ground; g.fillRect(0, 0, W, H);
+    A.scallops(g, 0, L.hud, W, H - L.hud, 38, pattern);
+    // carpet: a stepped half sunburst under the thumb
+    const cy = H, top = L.capY + 20, r = Math.min(W * 0.47, cy - top);
+    if (r > 26) {
+      g.save(); g.fillStyle = ground; g.beginPath(); g.arc(W / 2, cy, r, Math.PI, 0); g.fill();
+      A.rays(g, W / 2, cy, r - 7, 9, pattern, Math.PI, TAU);
+      g.strokeStyle = C.gold; for (const [k, w] of [[r, 3], [r - 6, 1.2], [r * 0.4, 2], [r * 0.4 - 5, 1.2]]) { if (k < 4) continue; g.lineWidth = w; g.beginPath(); g.arc(W / 2, cy, k, Math.PI, 0); if (k === r * 0.4) { g.fillStyle = pattern; g.fill(); } g.stroke(); }
+      g.restore();
+    }
+    // cornice behind the score
+    g.fillStyle = C.wall; g.fillRect(0, 0, W, L.hud); g.fillStyle = C.gold; g.fillRect(0, L.hud - 3, W, 2.5); g.fillRect(0, L.hud - 7, W, 1);
+    // walls: triple line, stepped corners
+    const wall = (o, col) => { g.fillStyle = col; g.fillRect(ox - o, oy - o, bw + o * 2, bh + o * 2); };
+    wall(18, C.ink); wall(16.5, C.gold); wall(14.5, C.ink); wall(13.5, pattern); wall(5, C.ink); wall(4, C.gold);
+    g.strokeStyle = C.gold; g.lineWidth = 1; g.strokeRect(ox - 9, oy - 9, bw + 18, bh + 18);
+    for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      g.save(); g.translate(sx < 0 ? ox : ox + bw, sy < 0 ? oy : oy + bh); g.scale(sx, sy);
+      g.fillStyle = C.ink; g.fillRect(0, 0, 19, 19); g.fillStyle = C.gold; g.fillRect(0, 0, 17.5, 17.5); g.fillStyle = C.jade; g.fillRect(3, 3, 11.5, 11.5);
+      A.rays(g, 3, 3, 14, 3, C.ray, 0, Math.PI / 2); g.restore();
+    }
+    // marble
+    for (let y = 0; y < 9; y++) for (let x = 0; x < 7; x++) { g.fillStyle = (x + y) % 2 ? C.dark : C.light; g.fillRect(ox + x * cell, oy + y * cell, cell, cell); }
+    g.strokeStyle = C.inlay; g.lineWidth = 1; g.beginPath();
+    for (let x = 1; x < 7; x++) { g.moveTo(ox + x * cell, oy); g.lineTo(ox + x * cell, oy + bh); } for (let y = 1; y < 9; y++) { g.moveTo(ox, oy + y * cell); g.lineTo(ox + bw, oy + y * cell); } g.stroke();
+    g.fillStyle = C.inlay; const q = cell * 0.09; for (let y = 1; y < 9; y++) for (let x = 1; x < 7; x++) { const a = ox + x * cell, b = oy + y * cell; g.beginPath(); g.moveTo(a, b - q); g.lineTo(a + q, b); g.lineTo(a, b + q); g.lineTo(a - q, b); g.fill(); }
+    for (const d of f.doors) { g.save(); toDoor(g, d); A.doorway(g, cell * 1.02, d.d % 2 ? L.wall + 1 : L.deep, false); g.restore(); }
+    for (const p of f.pillars) { g.save(); g.translate(px(p[0]), py(p[1])); A.pillar(g, cell * 0.98); g.restore(); }
+  }
+  const toDoor = (g, d) => { g.translate(d.d === 1 ? ox + cell * 7 : d.d === 3 ? ox : px(d.x), d.d === 0 ? oy : d.d === 2 ? oy + cell * 9 : py(d.y)); g.rotate(d.d * Math.PI / 2); };
+
+  /* ================= sound ================= */
+  const tone = (f, d, type, v) => kit.sound(f, d, type, v);
+  const tones = (list) => list.forEach(([at, f, d, type, v]) => (at ? setTimeout(() => tone(f, d, type, v), at * 1000) : tone(f, d, type, v)));
+
+  /* ================= views ================= */
+  const eleView = (e) => ({ id: e.id, x: e.x, y: e.y, face: 2, want: 2, wantT: Math.random(), outfit: e.id % 4, scare: 0, scareTo: 0, run: null, lift: 0, sq: 0, sqV: 0, ph: Math.random() * 0.8, blinkT: 1 + Math.random() * 4, drop: 0, hat: 0, scale: 1, alpha: 1, z: 0 });
+  const birdView = (b) => ({ id: b.id, type: b.type, x: b.x, y: b.y, flip: b.x > S.mouse.x, lift: 0, ph: Math.random() * 6, alpha: 1, pose: 'go', enter: 0 });
+  function rebuild() {
+    V.mouse = { x: S.mouse.x, y: S.mouse.y, face: 2, lift: 0, sq: 0, sqV: 0, idle: 0, no: 0, carried: false };
+    V.els.clear(); V.birds.clear(); S.els.forEach((e) => V.els.set(e.id, eleView(e))); S.birds.forEach((b) => V.birds.set(b.id, birdView(b)));
+    settle();
+  }
+  /* make the picture agree with the rules after every turn */
+  function settle() {
+    const m = V.mouse; m.x = S.mouse.x; m.y = S.mouse.y; m.lift = 0; m.carried = false;
+    for (const e of S.els) { let v = V.els.get(e.id); if (!v) { v = eleView(e); V.els.set(e.id, v); } v.x = e.x; v.y = e.y; v.run = null; v.scareTo = 0; v.lift = 0; v.z = 0; }
+    for (const [id, v] of V.els) if (!v.leaving && !S.els.some((e) => e.id === id)) V.els.delete(id);
+    for (const b of S.birds) { let v = V.birds.get(b.id); if (!v) { v = birdView(b); V.birds.set(b.id, v); } v.x = b.x; v.y = b.y; v.lift = 0; v.pose = R.habit(b.type, b.age + 1); }
+    for (const id of [...V.birds.keys()]) if (!S.birds.some((b) => b.id === id)) V.birds.delete(id);
+    shownScore = S.score; shownLives = S.lives; shownLeft = S.left;
+    danger = []; for (const a of R.actions(S)) if (R.step(S, a).caught) danger.push({ a, x: S.mouse.x + (a < 4 ? R.D[a][0] : 0), y: S.mouse.y + (a < 4 ? R.D[a][1] : 0), t: 0 });
+    refreshPreview(); pickHint();
+  }
+
+  /* ================= run flow ================= */
+  function start() {
+    S = R.newRun(); mode = 'play'; modeT = 0; turn = null; buffered = null; lift = null; over = null; fx = []; doorGlow = {}; caption = null; bestStep = 0; bestBefore = kit.best(); newBest = false; needle = 1; preview = null; demo.wait = 0; demo.plan = null;
+    rebuild(); kit.buzz('light'); tones([[0, 523, 0.12, 'triangle', 0.06], [0.09, 784, 0.18, 'triangle', 0.06]]);
+    if (demo.on) demo.skip = demoSkip();
+  }
+  function gameOver() { mode = 'over'; modeT = 0; kit.saveBest(S.score); newBest = S.score > bestBefore; over = { score: S.score, floor: S.floor, step: bestStep }; preview = null; press = null; danger = []; tones([[0, 392, 0.3, 'sine', 0.06], [0.25, 330, 0.3, 'sine', 0.06], [0.5, 262, 0.7, 'sine', 0.06]]); }
+  function pause() { if (mode !== 'play') return; mode = 'paused'; modeT = 0; press = null; preview = null; buffered = null; kit.saveBest(S.score); }
+  function resume() { if (mode === 'paused') { mode = 'play'; modeT = 1; } }
+  kit.onPause(pause);
+  window.addEventListener('pagehide', pause); window.addEventListener('blur', () => { press = null; preview = null; });
+
+  const say = (s, t) => { caption = { s, t: t || 2.2, a: 0 }; };
+
+  /* ================= one turn, animated ================= */
+  function act(a) {
+    if (turn || lift || !R.legal(S, a)) return false;
+    const ev = [], ar = [], was = S; S = R.step(S, a, ev);
+    const cleared = S.cleared, caught = S.caught; R.arrivals(S, ar);
+    const T = { t: 0, tw: [], cues: [], dur: 0, a, cleared, caught }, m = V.mouse;
+    const tween = (o, k, to, t0, d, e, from) => T.tw.push({ o, k, from, to, t0, t1: t0 + d, e: e || ((x) => x), on: false });
+    const cue = (t, f) => T.cues.push({ t, f });
+    preview = null; danger = []; hint = null;
+    // the mouse
+    if (a < 4) { m.face = a; m.idle = 0; tween(m, 'x', S.mouse.x, 0, 0.12, inOut); tween(m, 'y', S.mouse.y, 0, 0.12, inOut); tween(m, 'lift', 16, 0, 0.06, out, 0); tween(m, 'lift', 0, 0.06, 0.06, (x) => x * x); tone(1200, 0.03, 'sine', 0.05); learn('step'); }
+    else { m.face = 2; m.idle = 0; m.sqV = 5; tween(m, 'lift', 9, 0, 0.06, out, 0); tween(m, 'lift', 0, 0.06, 0.06); tones([[0, 1800, 0.05, 'sine', 0.06], [0.05, 2300, 0.05, 'sine', 0.06]]); fx.push({ kind: 'ring', x: px(S.mouse.x), y: py(S.mouse.y), t: 0, life: 0.4 }); learn('squeak'); }
+    cue(0.12, () => { m.sqV = -4; });
+    // first pass: when does every charge start and stop at 22 squares a second?
+    const ch = ev.filter((e) => e.kind === 'charge'), birds = ev.filter((e) => e.kind === 'bird'), SP = 22; let end = 0.12;
+    ev.forEach((e) => {
+      if (e.kind !== 'charge') return;
+      e.t0 = e.parent < 0 ? 0.2 : ev[e.parent].t1 + 0.05;
+      e.n = Math.abs(e.x - e.fx) + Math.abs(e.y - e.fy); e.t1 = e.t0 + (e.n + (e.end === 'out' ? 0.7 : 0)) / SP; e.t2 = e.t1 + (e.bx >= 0 ? 0.07 : 0); end = Math.max(end, e.t2);
+    });
+    // second pass: squeeze long stampedes so the whole turn fits in 0.6 s
+    const room = 0.6 - 0.13 - 0.2, k = end - 0.2 > room ? room / (end - 0.2) : 1, q = (t) => (t <= 0.2 ? t : 0.2 + (t - 0.2) * k);
+    ch.forEach((e) => {
+      const v = V.els.get(e.id); if (!v) return; const t0 = q(e.t0), t1 = q(e.t1), t2 = q(e.t2), [dx, dy] = R.D[e.d], root = e.parent < 0;
+      cue(root ? 0.1 : Math.max(0, t0 - 0.03), () => { v.face = e.d; v.want = e.d; v.wantT = 0.5; v.scare = 1; v.scareTo = 1; v.z = 5; v.sqV = root ? 5 : 7; kit.buzz(root ? 'light' : 'medium'); const f = 330 * Math.pow(1.122, e.count - 1); tones([[0, f, 0.07, 'sawtooth', 0.035], [0.05, f * 1.5, 0.12, 'sawtooth', 0.035]]); if (root) fx.push({ kind: 'bang', v, t: 0, life: 0.35 }); });
+      if (root) { tween(v, 'lift', 20, 0.1, 0.05, out, 0); tween(v, 'lift', 0, 0.15, 0.05); }
+      cue(t0, () => { v.run = v.run || 0.01; puff(v.x, v.y, 3); });
+      const ex = e.end === 'out' ? 0.7 : 0;
+      if (dx) tween(v, 'x', e.x + dx * ex, t0, Math.max(0.01, t1 - t0)); else tween(v, 'y', e.y + dy * ex, t0, Math.max(0.01, t1 - t0));
+      for (let i = 1; i < e.n; i += 2) cue(lerp(t0, t1, i / (e.n + ex)), () => puff(v.x - dx * 0.4, v.y - dy * 0.4 + 0.3, 2));
+      e.hits.forEach((h) => cue(lerp(t0, t1, clamp((Math.abs(h.x - e.fx) + Math.abs(h.y - e.fy) - 0.5) / (e.n + ex), 0, 1)), () => bowl(h, e.d)));
+      if (e.end === 'out') cue(t1, () => leave(v, e));
+      if (e.end === 'pass') cue(t1, () => { v.sqV = 8; v.run = null; v.scareTo = 0; v.z = 0; });
+      if (e.end === 'old') cue(t1, () => { v.sqV = 7; v.run = null; v.scareTo = 0; v.z = 0; puff(v.x + dx * 0.4, v.y + dy * 0.4 + 0.3, 4); tone(140, 0.1, 'triangle', 0.08); if (!demo.on) once('oldstop', 'One elephant will not shift him. Send two.', 3.2); });
+      if (e.end === 'wall') {
+        cue(t1, () => { v.sqV = 9; v.run = null; v.scareTo = 0; shake.t = 0.14; shake.dx = dx; shake.dy = dy; kit.buzz('medium'); tone(90, 0.12, 'triangle', 0.14); puff(v.x + dx * 0.4, v.y + dy * 0.4, 4); if (v.outfit === 0) { v.hat = 0.55; fx.push({ kind: 'hat', v, t: 0, life: 0.55, dx }); } });
+        if (e.bx >= 0) tween(v, dx ? 'x' : 'y', dx ? e.bx : e.by, t1, Math.max(0.03, t2 - t1), out);
+      }
+    });
+    end = q(end);
+    const gained = S.score - was.score - (cleared ? 50 : 0); if (gained > bestStep) bestStep = gained;
+    if (S.k >= 3) cue(end, () => say(S.k + ' in one step! ' + gained + ' points', 2.4));
+    // the peacocks answer
+    const bt = Math.max(0.12, end - 0.02); let done = Math.max(end, 0.14);
+    birds.forEach((e) => {
+      const v = V.birds.get(e.id); if (!v) return; if (e.x !== e.fx) cue(bt, () => { v.flip = e.x < e.fx; }); else cue(bt, () => { if (S.mouse.x !== e.x) v.flip = S.mouse.x < e.x; });
+      cue(bt, () => { v.pose = 'go'; }); tween(v, 'x', e.x, bt, 0.13, inOut); tween(v, 'y', e.y, bt, 0.13, inOut); tween(v, 'lift', 9, bt, 0.065, out, 0); tween(v, 'lift', 0, bt + 0.065, 0.065); done = Math.max(done, bt + 0.13);
+    });
+    if (caught) { const c = ev.find((e) => e.kind === 'catch'); done = scoop(T, tween, cue, V.birds.get(c.id), done); }
+    // arrivals start as the turn ends and do not hold up the next tap
+    ar.forEach((e) => {
+      if (e.kind === 'arrive') cue(done, () => { const v = eleView(e); v.drop = 0.34; V.els.set(e.id, v); });
+      if (e.kind === 'enter') cue(done, () => { const b = S.birds.find((x) => x.id === e.id); if (!b) return; const v = birdView(b); v.enter = 0.18; v.ed = e.d; V.birds.set(b.id, v); tone(520, 0.05, 'square', 0.015); });
+      if (e.kind === 'peep') cue(done, () => tones([[0, 640, 0.05, 'square', 0.014], [0.08, 560, 0.07, 'square', 0.014]]));
+      if (e.kind === 'crowd') {
+        cue(done, () => { say('Too crowded! That cost a cheese', 2.8); loseCheese(); kit.buzz('heavy'); tones([[0, 196, 0.2, 'triangle', 0.1], [0.12, 165, 0.25, 'triangle', 0.1]]); e.ids.forEach((id, i) => { const v = V.els.get(id); if (v) { v.leaving = 0.4 + i * 0.04; v.sulk = true; } }); });
+        done += S.lives <= 0 ? 0.6 : 0.1;
+      }
+    });
+    T.dur = done; turn = T; return true;
+  }
+
+  function leave(v, e) {
+    const [dx, dy] = R.D[e.d]; v.leaving = 0.2; v.vx = dx * 7; v.vy = dy * 7;
+    const door = R.spec(S.floor).doors.find((d) => d.d === e.d && (e.d % 2 ? d.y === e.y : d.x === e.x)); if (door) doorGlow[door.x + ',' + door.y + ',' + door.d] = { d: door, t: 0.35 };
+    points(e.pts, e.k, px(e.x) + dx * cell * 0.1, py(e.y) + dy * cell * 0.1, e.k > 0 ? C.gold : C.cream); shownLeft = Math.max(0, shownLeft - 1);
+    const f = [523, 659, 784, 1047, 1319][Math.min(4, e.k - 1)]; tones([[0, f, 0.16, 'triangle', 0.09], [0.07, f * 1.5, 0.2, 'triangle', 0.06]]);
+    for (let i = 0; i < 8; i++) { const a = e.d * Math.PI / 2 - Math.PI / 2 + (i / 7 - 0.5) * 2.2; fx.push({ kind: 'bit', x: px(e.x) + dx * cell * 0.5, y: py(e.y) + dy * cell * 0.5, vx: Math.cos(a) * (90 + i % 3 * 50), vy: Math.sin(a) * (90 + i % 3 * 50), t: 0, life: 0.55, col: [C.gold, C.ray, C.cream][i % 3], r: 2.5 + i % 2, rot: i }); }
+  }
+  function points(p, k, x, y, col) { shownScore += p; scorePop = 1; fx.push({ kind: 'pts', s: '+' + p, x: clamp(x, 34, W - 34), y, t: 0, life: 0.95, size: 20 + Math.min(5, k) * 3.4, col, top: true }); }
+  function bowl(h, d) {
+    const v = V.birds.get(h.id); if (!v) return; V.birds.delete(h.id); const [dx, dy] = R.D[d], sx = dx || (Math.random() < 0.5 ? -0.5 : 0.5);
+    fx.push({ kind: 'fly', type: v.type, x: px(h.x), y: py(h.y), vx: sx * 130, vy: -210, t: 0, life: 1.5, top: true, spin: sx * 2 });
+    for (let i = 0; i < 3; i++) fx.push({ kind: 'feather', x: px(h.x) + (i - 1) * 8, y: py(h.y) - 10, vx: (i - 1) * 46 + dx * 30, vy: -70 - i * 14, t: 0, life: 1.3, col: v.type === 'waiter' ? C.dark : C.tail, ph: i * 2, top: true });
+    points(h.pts, h.k, px(h.x), py(h.y) - 6, C.ray); kit.buzz('medium'); tones([[0, 700, 0.06, 'square', 0.022], [0.05, 600, 0.06, 'square', 0.02], [0.1, 500, 0.1, 'square', 0.018]]); learn('peacock');
+  }
+  function loseCheese() { shownLives = Math.max(0, shownLives - 1); fx.push({ kind: 'cheese', i: shownLives, t: 0, life: 0.7, top: true }); }
+  function scoop(T, tween, cue, b, t) {
+    const m = V.mouse, x = S.mouse.x, y = S.mouse.y;
+    cue(t, () => { kit.buzz('heavy'); tones([[0, 392, 0.14, 'triangle', 0.1], [0.13, 330, 0.14, 'triangle', 0.1], [0.26, 262, 0.3, 'triangle', 0.1]]); loseCheese(); m.carried = true; m.face = 2; say(S.lives > 0 ? 'Caught! ' + (S.lives === 1 ? 'Last cheese' : S.lives + ' cheeses left') : 'Caught! That was the last cheese', 2.6); if (b) b.z = 9; shake.t = 0.1; shake.dx = 0; shake.dy = 1; });
+    if (b) { tween(b, 'lift', 34, t, 0.22, out, 0); tween(b, 'lift', 0, t + 0.45, 0.14, (q) => q * q); }
+    tween(m, 'lift', 62, t, 0.22, out, 0); tween(m, 'lift', 0, t + 0.45, 0.2, (q) => q * q);
+    cue(t + 0.6, () => { m.sqV = -9; m.carried = false; });
+    let i = 0; for (const v of V.birds.values()) { const side = v.x < 3 || (v.x === 3 && i % 2) ? -1 : 1, d = 0.5 + 0.02 * i++; cue(t + d, () => { v.flip = side < 0; v.strut = true; v.pose = 'go'; }); tween(v, 'x', v.x + side * 2.4, t + d, 0.38); tween(v, 'alpha', 0, t + d + 0.12, 0.26); }
+    return t + 0.9;
+  }
+  function puff(x, y, n) { for (let i = 0; i < n; i++) fx.push({ kind: 'dust', x: px(x) + (Math.random() - 0.5) * cell * 0.5, y: py(y) + cell * 0.12 + (Math.random() - 0.5) * 8, vx: (Math.random() - 0.5) * 50, vy: -12 - Math.random() * 22, t: 0, life: 0.3 + Math.random() * 0.2, r: cell * (0.07 + Math.random() * 0.08) }); }
+
+  function endTurn() {
+    const T = turn; turn = null; settle();
+    if (S.lives <= 0) return gameOver();
+    if (T.cleared) { lift = { t: 0, from: S.floor, to: S.floor + 1, swapped: false }; say('Floor cleared! +50 and a cheese', 2); shownScore = S.score; scorePop = 1; tones([[0, 1047, 0.5, 'sine', 0.09], [0.28, 1319, 0.5, 'sine', 0.06]]); kit.buzz('medium'); buffered = null; press = null; danger = []; return; }
+    if (buffered) { const b = buffered; buffered = null; let a = aim(b.x, b.y); if (b.flick !== undefined) a = R.legal(S, b.flick) ? b.flick : null; else if (a === R.SQUEAK && b.repeat) a = R.legal(S, T.a) ? T.a : null; if (a === null) shakeHead(); else act(a); }
+  }
+  function shakeHead() { V.mouse.no = 0.15; tone(240, 0.05, 'sine', 0.05); }
+
+  /* ================= hints under the floor, each shown until done once ================= */
+  function learn(k) { if (demo.on || seen.has(k)) return; seen.add(k); kit.set('hints', [...seen]); }
+  function once(k, s, t) { if (seen.has(k) || demo.on) return; learn(k); say(s, t); }
+  function pickHint() {
+    hint = null; if (demo.on || mode === 'title') return;
+    const types = new Set(S.birds.map((b) => b.type)); if (S.peep) types.add(S.peep.type);
+    if (!seen.has('step')) hint = 'Step up. See what happens.';
+    else if (types.has('waiter') && !seen.has('waiter')) once('waiter', 'White waiters only move on the diagonal.', 4);
+    else if (types.has('old') && !seen.has('old')) once('old', 'The old peacock takes two elephants to shift.', 4);
+    else if (S.birds.length && !seen.has('peacock')) hint = 'A peacock! Put an elephant between you.';
+    else if (S.birds.some((b) => R.habit(b.type, b.age + 1) === 'preen') && !seen.has('preen')) once('preen', 'Head under his wing: he skips this turn.', 3.6);
+    else if (S.turn >= 4 && !seen.has('hold')) hint = 'Hold to look before you step.';
+    else if (S.turn >= 6 && !seen.has('squeak') && [0, 1, 2, 3].some((a) => !R.legal(S, a))) hint = 'Tap yourself to squeak.';
+  }
+
+  /* ================= input ================= */
+  function aim(x, y) {                            // which action does a finger at x,y mean? null = blocked
+    const dx = (x - px(S.mouse.x)) / cell, dy = (y - py(S.mouse.y)) / cell, ax = Math.abs(dx), ay = Math.abs(dy);
+    if (ax < 0.5 && ay < 0.5) return R.SQUEAK;
+    const h = dx > 0 ? 1 : 3, v = dy > 0 ? 2 : 0, first = ax >= ay ? h : v, second = ax >= ay ? v : h;
+    if (R.legal(S, first)) return first;
+    if (Math.hypot(dx, dy) > 1.5 && Math.min(ax, ay) > 0.5 && R.legal(S, second)) return second;
+    return null;
+  }
+  function look(a) { if (a === null || a === undefined) { preview = null; return; } if (preview && preview.a === a && preview.turn === S.turn) return; const ev = [], end = R.step(S, a, ev); preview = { a, ev, end, turn: S.turn, t: 0 }; }
+  function refreshPreview() { if (preview && preview.turn !== S.turn) preview = null; }
+  const onPause = (x, y) => (mode === 'play') && x >= L.pauseX - 4 && x <= L.pauseX + 46 && y >= L.pauseY - 6 && y <= L.pauseY + 48;
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); if (press) return; const x = e.clientX, y = e.clientY;
+    if (onPause(x, y)) { tone(700, 0.05, 'triangle', 0.05); pause(); press = null; return; }
+    press = { id: e.pointerId, x, y, sx: x, sy: y, t: 0, mode, looked: false, early: turn && turn.t < 0.25 && turn.a < 4 };
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  window.addEventListener('pointermove', (e) => { if (press && e.pointerId === press.id) { press.x = e.clientX; press.y = e.clientY; } });
+  window.addEventListener('pointerup', (e) => {
+    if (!press || e.pointerId !== press.id) return; const p = press; press = null; p.x = e.clientX; p.y = e.clientY; const was = preview; preview = null;
+    if (p.mode !== mode) return;
+    if (mode === 'title') return start();
+    if (mode === 'over') { if (modeT > 0.5) start(); return; }
+    if (mode === 'paused') return resume();
+    if (demo.on || p.sy < L.hud || lift) return;
+    if (p.y < L.hud) return;                      // slid up into the HUD: cancelled
+    // a quick flick works too, whichever way it goes
+    const fx = p.x - p.sx, fy = p.y - p.sy; let flick;
+    if (p.t < 0.3 && !p.looked && Math.hypot(fx, fy) > 26) flick = Math.abs(fx) > Math.abs(fy) ? (fx > 0 ? 1 : 3) : (fy > 0 ? 2 : 0);
+    if (turn) { buffered = { x: p.x, y: p.y, flick, repeat: p.early }; return; }
+    if (p.looked) learn('hold');
+    const a = flick !== undefined ? (R.legal(S, flick) ? flick : null) : p.looked && was ? was.a : aim(p.x, p.y);
+    if (a === null) shakeHead(); else act(a);
+  });
+  window.addEventListener('pointercancel', () => { press = null; preview = null; });
+  window.addEventListener('keydown', (e) => {
+    const k = { ArrowUp: 0, ArrowRight: 1, ArrowDown: 2, ArrowLeft: 3, ' ': 4 }[e.key];
+    if (e.key === 'Escape' || e.key === 'p') return mode === 'paused' ? resume() : pause();
+    if (e.repeat || (k === undefined && e.key !== 'Enter')) return;
+    if (mode === 'title') return start(); if (mode === 'over') { if (modeT > 0.5) start(); return; } if (mode === 'paused') return resume();
+    if (k !== undefined && !demo.on && !turn && !lift && !act(k)) shakeHead();
+  });
+
+  /* ================= demo autopilot: looks three turns ahead, one candidate per frame ================= */
+  const demo = { on: false, fresh: false, wait: 0, plan: null, skip: null };
+  function demoTick(dt) {
+    if (demo.skip) { const t0 = performance.now(); while (performance.now() - t0 < 5) if (demo.skip.next().done) { demo.skip = null; break; } return; }
+    if (turn || lift) { demo.plan = null; return; }
+    if (!demo.plan) demo.plan = { left: R.actions(S), best: -1e9, a: R.SQUEAK, t: 0 };
+    const p = demo.plan; p.t += dt;
+    if (p.left.length) { const a = p.left.shift(), v = R.judge(S, a, 3); if (v > p.best) { p.best = v; p.a = a; } return; }
+    look(p.a); if (p.t >= 0.34) { demo.plan = null; act(p.a); }
+  }
+  /* Store pictures should show a party in full swing, so the demo first plays the opening floors
+     out of sight, by the same rules, and joins the run on floor 5. demo(true, true) skips this. */
+  function* demoSkip() {
+    let s = null, peak = 0;
+    for (let tries = 0; tries < 4000; tries++) {
+      if (!s || s.lives <= 0) { s = R.newRun(); peak = 0; }
+      const before = s.score; s = R.step(s, R.choose(s, 2)); peak = Math.max(peak, s.score - before - (s.cleared ? 50 : 0));
+      if (s.cleared) R.openFloor(s, s.floor + 1); else R.arrivals(s);
+      if (s.floor > 6) s = null;
+      else if (s.floor >= 5 && s.lives >= 2 && s.birds.length >= 2 && new Set(s.birds.map((b) => b.type)).size >= 2 && s.els.length >= 8 && s.left >= 15 && s.left <= 20) break;
+      yield;
+    }
+    if (!s || s.lives <= 0) return;
+    S = s; bestStep = peak; needle = S.floor; fx = []; doorGlow = {}; turn = null; lift = null; caption = null; rebuild();
+  }
+  window.__game = {
+    state: () => ({ mode, score: S ? S.score : 0, floor: S ? S.floor : 0, lives: S ? S.lives : 0, turn: S ? S.turn : 0, busy: !!(turn || lift || demo.skip) }),
+    demo: (on, fresh) => { demo.on = !!on; demo.plan = null; demo.skip = null; preview = null; press = null; hint = null; if (!on) return; if (mode === 'title' || mode === 'over') { if (fresh) { demo.on = false; start(); demo.on = true; } else start(); } else if (mode === 'play' && !fresh) demo.skip = demoSkip(); }
+  };
+
+  /* ================= update ================= */
+  function update(dt) {
+    clock += dt; modeT += dt; if (mode === 'paused') return;
+    scorePop = Math.max(0, scorePop - dt * 4); if (shake.t > 0) shake.t -= dt;
+    for (const k in doorGlow) if ((doorGlow[k].t -= dt) <= 0) delete doorGlow[k];
+    if (caption) { caption.a += dt; if ((caption.t -= dt) <= 0) caption = null; }
+    for (const f of fx) { f.t += dt; if (f.vx !== undefined) { f.x += f.vx * dt; f.y += f.vy * dt; if (f.kind === 'fly') f.vy -= 120 * dt; else if (f.kind === 'feather') { f.vy = Math.min(46, f.vy + 190 * dt); f.vx *= 1 - 1.6 * dt; } else if (f.kind === 'bit') { f.vy += 260 * dt; } } }
+    fx = fx.filter((f) => f.t < f.life);
+    if (!S) return;
+    if (turn) {
+      const T = turn; T.t += dt;
+      for (const c of T.cues) if (!c.done && T.t >= c.t) { c.done = true; c.f(); }
+      for (const w of T.tw) if (!w.end && T.t >= w.t0) { if (!w.on) { w.on = true; if (w.from === undefined) w.from = w.o[w.k]; } const p = clamp((T.t - w.t0) / (w.t1 - w.t0), 0, 1); w.o[w.k] = lerp(w.from, w.to, w.e(p)); if (p >= 1) w.end = true; }
+      if (T.t >= T.dur) endTurn();
+    }
+    if (lift) {
+      lift.t += dt;
+      if (!lift.swapped && lift.t > 0.42) { lift.swapped = true; R.openFloor(S, lift.to); fx = []; rebuild(); danger = []; paintRoom(S.floor); }
+      if (lift.t > 1.1) { lift = null; settle(); }
+    }
+    const goal = lift && lift.t > 0.2 ? lift.to : S.floor; needle += (goal - needle) * Math.min(1, dt * 7);
+    if (mode === 'play') {
+      if (press && press.mode === 'play') { press.t += dt; if (press.t >= 0.18 && !turn && !lift && !demo.on && press.sy >= L.hud) { press.looked = true; if (press.y < L.hud) preview = null; else look(aim(press.x, press.y)); } }
+      if (demo.on) demoTick(dt);
+    }
+    if (preview) preview.t += dt; for (const d of danger) d.t += dt;
+    // characters
+    const m = V.mouse; m.idle += dt; if (m.no > 0) m.no -= dt; spring(m, dt); if (m.idle > (m.face === 0 ? 0.45 : 1.6) && m.face !== 2 && !turn) m.face = 2;
+    for (const v of V.els.values()) {
+      spring(v, dt); if (v.run) v.run += dt * 32; v.scare += (v.scareTo - v.scare) * Math.min(1, dt * (v.scareTo > v.scare ? 40 : 5)); if (v.hat > 0) v.hat -= dt;
+      if (v.drop > 0) { v.drop -= dt; if (v.drop <= 0) { v.drop = 0; v.sqV = 11; puff(v.x, v.y + 0.25, 5); tone(110, 0.08, 'triangle', 0.09); } }
+      if ((v.blinkT -= dt) < -0.12) v.blinkT = 1.5 + Math.random() * 4;
+      if (v.leaving !== undefined) { v.leaving -= dt; v.x += (v.vx || 0) * dt; v.y += (v.vy || 0) * dt; v.alpha = clamp(v.leaving / (v.sulk ? 0.35 : 0.16), 0, 1); v.scale = v.sulk ? 1 : 0.55 + 0.45 * v.alpha; if (v.leaving <= 0) V.els.delete(v.id); continue; }
+      // an elephant never takes its eyes off the mouse
+      if (!v.run && !v.scareTo) { const dx = m.x - v.x, dy = m.y - v.y, w = Math.abs(dx) > Math.abs(dy) * 0.9 ? (dx > 0 ? 1 : 3) : 2; if (w !== v.want) { v.want = w; v.wantT = 0.2 + Math.random() * 0.7; } else if (v.face !== w && (v.wantT -= dt) <= 0) { v.face = w; v.sqV = 2; } }
+    }
+    for (const v of V.birds.values()) if (v.enter > 0) v.enter = Math.max(0, v.enter - dt);
+  }
+  const spring = (v, dt) => { const n = Math.max(1, Math.ceil(dt / 0.012)), h = dt / n; for (let i = 0; i < n; i++) { v.sqV += (-v.sq * 620 - v.sqV * 20) * h; v.sq = clamp(v.sq + v.sqV * h, -0.32, 0.32); } };
+
+  /* ================= draw ================= */
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1;
+    if (mode === 'title') return drawTitle();
+    paintRoom(S.floor); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(bg, 0, 0); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (shake.t > 0) { const k = Math.sin(shake.t * 90) * 3 * shake.t / 0.14; ctx.translate((shake.dx || 0) * k, (shake.dy || 0) * k); }
+    drawBoard();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (lift) drawLift();
+    drawHud();
+    if (mode === 'paused') drawPaused(); if (mode === 'over') drawOver();
+  }
+  const put = (x, y, s, f) => { ctx.save(); ctx.translate(x, y); ctx.scale(s / 100, s / 100); f(); ctx.restore(); };
+
+  function drawBoard() {
+    for (const k in doorGlow) { const g = doorGlow[k]; ctx.save(); toDoor(ctx, g.d); ctx.globalAlpha = clamp(g.t / 0.2, 0, 1); A.doorway(ctx, cell * 1.02, g.d.d % 2 ? L.wall + 1 : L.deep, true); ctx.restore(); }
+    // spotlight for the next guest
+    if (S.spot && !lift && !turn) {
+      const x = px(S.spot.x), y = py(S.spot.y), r = cell * (0.4 + 0.02 * Math.sin(clock * 5));
+      ctx.fillStyle = 'rgba(242,182,50,.3)'; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill(); ctx.strokeStyle = C.gold; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.save(); ctx.translate(x, y); ctx.rotate(clock * 0.8); ctx.lineWidth = 2; ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * TAU / 8; ctx.moveTo(Math.cos(a) * r * 0.62, Math.sin(a) * r * 0.62); ctx.lineTo(Math.cos(a) * r * 0.84, Math.sin(a) * r * 0.84); } ctx.stroke(); ctx.restore();
+    }
+    // a peacock about to come in
+    if (S.peep && !lift && mode !== 'over') { ctx.save(); const p = S.peep; toDoor(ctx, p); const side = p.d % 2, up = 3 * Math.sin(clock * 4);
+      ctx.rotate(-p.d * Math.PI / 2); ctx.translate((side ? (p.d === 1 ? -1 : 1) * 0.1 : 0) * cell, (p.d === 0 ? -0.1 : p.d === 2 ? 0.34 : 0.14) * cell);
+      ctx.scale(cell / 88, cell / 88); ctx.translate(0, up); A.peeper(ctx, { type: p.type, sway: Math.sin(clock * 2.2) }); ctx.restore(); }
+    // where not to step
+    for (const d of danger) if (!turn && !lift && mode !== 'over') {
+      const s = cell * (0.8 + 0.05 * Math.sin(clock * 6)) * back(clamp(d.t / 0.2, 0, 1)); ctx.globalAlpha = 0.92;
+      if (d.a === R.SQUEAK) { ctx.strokeStyle = C.danger; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(px(d.x), py(d.y), cell * 0.46, 0, TAU); ctx.stroke(); } else put(px(d.x), py(d.y), s, () => A.dangerEye(ctx)); ctx.globalAlpha = 1;
+    }
+    const m = V.mouse; if (!m.carried) mouseRing(px(m.x), py(m.y));
+    if (preview) drawPreviewUnder();
+    // everybody, back to front
+    const all = [];
+    for (const v of V.els.values()) all.push({ y: v.y + (v.z || 0), f: () => drawElephant(v) });
+    for (const v of V.birds.values()) all.push({ y: v.y + (v.z || 0) + (v.type === 'old' ? -0.02 : 0), f: () => drawBird(v) });
+    all.push({ y: m.y + (m.carried ? 8.9 : 0.01), f: drawMouse });
+    all.sort((a, b) => a.y - b.y); for (const a of all) a.f();
+    if (preview) drawPreviewOver();
+    for (const f of fx) if (!f.top) drawFx(f);
+    for (const f of fx) if (f.top && f.kind !== 'cheese') drawFx(f);
+  }
+  function mouseRing(x, y) {
+    ctx.save(); ctx.translate(x, y); const r = cell * 0.43;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fillStyle = '#ffe3a0'; ctx.fill(); ctx.lineWidth = cell * 0.075; ctx.strokeStyle = C.ink; ctx.stroke(); ctx.lineWidth = cell * 0.045; ctx.strokeStyle = C.gold; ctx.stroke();
+    ctx.lineWidth = 1.6; ctx.beginPath(); for (let i = 0; i < 16; i++) { const a = i * TAU / 16; ctx.moveTo(Math.cos(a) * r * 0.74, Math.sin(a) * r * 0.74); ctx.lineTo(Math.cos(a) * r * 0.88, Math.sin(a) * r * 0.88); } ctx.stroke(); ctx.restore();
+  }
+  const beat = (ph) => Math.sin((clock / 1.4) * TAU + ph);
+  function drawElephant(v) {
+    const x = px(v.x), y = py(v.y), m = V.mouse, dx = m.x - v.x, dy = m.y - v.y, dist = Math.hypot(dx, dy) || 1, near = v.run || v.leaving !== undefined ? 0 : clamp((3.2 - dist) / 6, 0, 0.36);
+    const drop = v.drop > 0 ? Math.pow(v.drop / 0.34, 1) : 0, hop = v.lift + drop * drop * 260;
+    ctx.globalAlpha = v.alpha * (drop > 0.85 ? (1 - drop) / 0.15 : 1);
+    put(x, y, cell * v.scale, () => { A.shadow(ctx, 31 - Math.min(16, hop * 0.12), 41); });
+    const st = v.run ? 0.07 : 0, side = v.face % 2;
+    put(x, y - hop * cell / 100, cell * v.scale, () => {
+      ctx.translate(0, 42); ctx.scale(1 + v.sq + (side ? st : -st * 0.6), 1 - v.sq + (side ? -st : st * 0.6)); ctx.translate(0, -42); if (v.run) ctx.translate(0, -Math.abs(Math.sin(v.run)) * 6);
+      const lk = { x: clamp(dx / dist * 1.1, -1, 1), y: clamp(dy / dist * 1.1, -1, 1) };
+      A.elephant(ctx, { face: v.face, outfit: v.outfit, sway: beat(v.ph), look: lk, scare: Math.max(v.scare, near), run: v.run, blink: v.blinkT < 0 && v.scare < 0.4 ? 1 : 0, hatOff: v.hat > 0 });
+    });
+    ctx.globalAlpha = 1;
+  }
+  function drawBird(v) {
+    let x = px(v.x), y = py(v.y); if (v.enter > 0) { const [dx, dy] = R.D[v.ed]; x += dx * cell * v.enter / 0.18 * 0.7; y += dy * cell * v.enter / 0.18 * 0.7; }
+    ctx.globalAlpha = v.alpha; const strut = v.strut ? Math.abs(Math.sin(clock * 18)) * 5 : 0;
+    put(x, y, cell, () => { A.shadow(ctx, 27, 42); ctx.translate(0, -v.lift - strut); if (v.pose === 'go' && !v.strut) ctx.translate(0, Math.sin(clock * 5 + v.ph) * 1.2); A.peacock(ctx, { type: v.type, flip: v.flip, pose: v.pose, sway: Math.sin(clock * 2 + v.ph) }); });
+    ctx.globalAlpha = 1;
+  }
+  function drawMouse() {
+    const m = V.mouse, no = m.no > 0 ? Math.sin(m.no * 84) * 6 : 0;
+    put(px(m.x), py(m.y), cell * 1.12, () => { if (!m.carried) A.shadow(ctx, 17 - m.lift * 0.2, 21); ctx.translate(no, 21 - m.lift); ctx.scale(1 - m.sq, 1 + m.sq); ctx.translate(0, -21); A.mouse(ctx, { face: m.face, sway: Math.sin(clock * 3), look: { x: Math.sin(clock * 0.9) * 0.8, y: 0 } }); });
+  }
+  function drawPreviewUnder() {
+    const p = preview, k = clamp(p.t / 0.12, 0, 1);
+    ctx.save(); ctx.globalAlpha = k; ctx.lineCap = 'round';
+    for (const e of p.ev) if (e.kind === 'charge') {
+      const [dx, dy] = R.D[e.d], ex = e.end === 'out' ? 0.72 : 0; if (e.end === 'out') { const d = R.spec(S.floor).doors.find((q) => q.d === e.d && q.x === e.x && q.y === e.y); if (d) { ctx.save(); toDoor(ctx, d); ctx.globalAlpha = k * (0.55 + 0.35 * Math.sin(clock * 9)); A.doorway(ctx, cell * 1.02, d.d % 2 ? L.wall + 1 : L.deep, true); ctx.restore(); } }
+      for (const [w, col, o] of [[7, C.ink, 0], [4, C.gold, 0]]) { ctx.strokeStyle = col; ctx.lineWidth = w; ctx.setLineDash([cell * 0.13, cell * 0.16]); ctx.lineDashOffset = -clock * 60 + o; ctx.beginPath(); ctx.moveTo(px(e.fx), py(e.fy)); ctx.lineTo(px(e.x + dx * ex), py(e.y + dy * ex)); ctx.stroke(); }
+    }
+    ctx.restore();
+  }
+  function drawPreviewOver() {
+    const p = preview, k = clamp(p.t / 0.12, 0, 1), m = p.end.mouse;
+    ctx.save(); let sum = 0;
+    for (const e of p.ev) if (e.kind === 'charge') {
+      const [dx, dy] = R.D[e.d], sx = e.bx >= 0 ? e.bx : e.x, sy = e.by >= 0 ? e.by : e.y, o = e.end === 'out'; sum += e.pts; e.hits.forEach((h) => { sum += h.pts; ctx.globalAlpha = k; put(px(h.x), py(h.y), cell * 0.9, () => { ctx.strokeStyle = C.ink; ctx.lineWidth = 12; ctx.lineCap = 'round'; for (const w of [12, 6]) { ctx.lineWidth = w; ctx.strokeStyle = w > 6 ? C.ink : C.gold; ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * TAU / 8 + clock * 2; ctx.moveTo(Math.cos(a) * 34, Math.sin(a) * 34); ctx.lineTo(Math.cos(a) * 46, Math.sin(a) * 46); } ctx.stroke(); } }); });
+      if (!o && (sx !== e.fx || sy !== e.fy)) { const v = V.els.get(e.id); ctx.globalAlpha = 0.42 * k; put(px(sx), py(sy), cell * 0.94, () => A.elephant(ctx, { face: e.d, outfit: v ? v.outfit : 0, sway: 0, look: { x: 0, y: 0 }, scare: 0.4, run: null, blink: 0 })); }
+      // arrow head
+      const hx = o ? px(e.x + dx * 0.95) : px(e.x + dx * 0.34), hy = o ? py(e.y + dy * 0.95) : py(e.y + dy * 0.34); ctx.globalAlpha = k; ctx.save(); ctx.translate(hx, hy); ctx.rotate(e.d * Math.PI / 2); ctx.beginPath(); const q = cell * 0.17; ctx.moveTo(0, -q); ctx.lineTo(q, q * 0.6); ctx.lineTo(-q, q * 0.6); ctx.closePath(); ctx.fillStyle = C.gold; ctx.strokeStyle = C.ink; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.stroke(); ctx.fill(); ctx.restore();
+    }
+    if (p.a < 4) { ctx.globalAlpha = 0.62 * k; put(px(m.x), py(m.y), cell * 1.12, () => A.mouse(ctx, { face: p.a, sway: 0 })); ctx.globalAlpha = k; ctx.setLineDash([4, 4]); ctx.lineDashOffset = -clock * 20; ctx.lineWidth = 2.5; ctx.strokeStyle = p.end.caught ? C.danger : C.gold; ctx.beginPath(); ctx.arc(px(m.x), py(m.y), cell * 0.43, 0, TAU); ctx.stroke(); }
+    else { ctx.globalAlpha = k; ctx.setLineDash([]); ctx.strokeStyle = C.gold; ctx.lineWidth = 2.5; for (let i = 0; i < 2; i++) { const r = ((clock * 1.4 + i * 0.5) % 1); ctx.globalAlpha = k * (1 - r); ctx.beginPath(); ctx.arc(px(m.x), py(m.y), cell * (0.4 + r * 0.6), 0, TAU); ctx.stroke(); } }
+    ctx.restore(); p.sum = sum;
+  }
+  function drawFx(f) {
+    const p = f.t / f.life; ctx.save();
+    if (f.kind === 'dust') { ctx.globalAlpha = 0.8 * (1 - p); ctx.fillStyle = C.inlay; ctx.beginPath(); ctx.arc(f.x, f.y, f.r * (0.7 + p), 0, TAU); ctx.fill(); }
+    else if (f.kind === 'ring') { for (let i = 0; i < 2; i++) { const r = clamp(p * 1.3 - i * 0.25, 0, 1); if (!r) continue; ctx.globalAlpha = 1 - r; ctx.strokeStyle = i ? C.gold : C.wall; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(f.x, f.y, cell * (0.4 + r * 0.9), 0, TAU); ctx.stroke(); } }
+    else if (f.kind === 'bang') { const s = back(clamp(p * 4, 0, 1)) * (p > 0.7 ? (1 - p) / 0.3 : 1); ctx.translate(px(f.v.x) + cell * 0.36, py(f.v.y) - cell * 0.62); ctx.scale(s, s); ctx.rotate(0.2); ctx.beginPath(); ctx.arc(0, 0, 10, 0, TAU); ctx.fillStyle = C.cream; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = C.ink; ctx.stroke(); A.deco(ctx, '!', 0, -7, 14, { col: C.danger, weight: 20 }); }
+    else if (f.kind === 'bit') { ctx.globalAlpha = 1 - p * p; ctx.translate(f.x, f.y); ctx.rotate(f.rot + f.t * 9); ctx.fillStyle = f.col; ctx.beginPath(); ctx.moveTo(0, -f.r * 1.6); ctx.lineTo(f.r, 0); ctx.lineTo(0, f.r * 1.6); ctx.lineTo(-f.r, 0); ctx.fill(); }
+    else if (f.kind === 'pts') { const s = back(clamp(f.t / 0.16, 0, 1)), h = f.size; ctx.globalAlpha = p > 0.72 ? (1 - p) / 0.28 : 1; ctx.translate(f.x, f.y - out(p) * 30); ctx.scale(s, s); A.deco(ctx, f.s, 0, -h / 2, h, { col: f.col, under: C.ink, weight: 13, halo: 22 }); }
+    else if (f.kind === 'fly') { ctx.translate(f.x, f.y); ctx.rotate(Math.sin(f.t * 6) * 0.25 + f.spin * 0.1); const s = cell * (1.05 + p * 0.5) / 100; ctx.scale(s, s); ctx.globalAlpha = p > 0.75 ? (1 - p) / 0.25 : 1; A.flyer(ctx, { type: f.type, t: f.t }); }
+    else if (f.kind === 'feather') { ctx.globalAlpha = p > 0.7 ? (1 - p) / 0.3 : 1; ctx.translate(f.x + Math.sin(f.t * 5 + f.ph) * 7, f.y); ctx.rotate(Math.sin(f.t * 5 + f.ph) * 0.8); ctx.scale(cell / 130, cell / 130); A.feather(ctx, f.col, f.col === C.dark ? C.cream : C.ray); }
+    else if (f.kind === 'hat') { const v = f.v, a = 4 * p * (1 - p); ctx.translate(px(v.x) + Math.sin(p * Math.PI) * -(f.dx || 0.4) * 14, py(v.y) - cell * 0.4 - a * cell * 0.7); ctx.rotate(p * TAU * ((f.dx || 1) > 0 ? -1 : 1)); ctx.scale(cell / 100, cell / 100); A.topHat(ctx); }
+    ctx.restore();
+  }
+
+  function drawHud() {
+    // score
+    const big = 30 * (1 + scorePop * 0.14); A.deco(ctx, commas(shownScore), W / 2, ST + 24 - big / 2, big, { col: C.gold, under: C.ink, halo: 10 });
+    const top = Math.max(bestBefore, kit.best(), shownScore); if (top) text('Best ' + commas(top), W / 2, ST + 54, 15, C.cream);
+    // cheese
+    for (let i = 0; i < 3; i++) put(W - 27 - (2 - i) * 29, ST + 30, 56, () => A.cheese(ctx, i < shownLives));
+    for (const f of fx) if (f.kind === 'cheese') { const p = f.t / f.life; ctx.save(); ctx.globalAlpha = 1 - p; ctx.translate(W - 27 - (2 - f.i) * 29, ST + 30 + p * p * 60); ctx.rotate(p * 1.6); ctx.scale(0.56, 0.56); A.cheese(ctx, true); ctx.restore(); }
+    // pause
+    ctx.save(); ctx.translate(L.pauseX + 20, L.pauseY + 20); ctx.beginPath(); ctx.arc(0, 0, 19, 0, TAU); ctx.fillStyle = C.ink; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = C.gold; ctx.stroke(); ctx.fillStyle = C.gold; ctx.fillRect(-6.5, -7.5, 4.5, 15); ctx.fillRect(2, -7.5, 4.5, 15); ctx.restore();
+    drawDial();
+    // caption
+    const y = L.capY; if (lift || mode === 'over') return;
+    let s = caption ? caption.s : hint, col = caption ? C.cream : '#ffe3a0';
+    if (!s && S.els.length >= 11) { s = S.els.length + ' of 14 on the floor' + (S.els.length >= 13 ? '. Clear some!' : ''); col = S.els.length >= 13 ? '#ffb27a' : C.cream; }
+    if (s) { const pop = caption ? back(clamp(caption.a / 0.16, 0, 1)) : 1; ctx.save(); ctx.translate(W / 2, y - 6); ctx.scale(pop, pop); ctx.font = `600 18px ${FONT}`; const w = Math.min(W - 40, ctx.measureText(s).width) + 26; ctx.fillStyle = theme(S.floor)[0]; pill(ctx, -w / 2, -13, w, 27); ctx.fill(); fitText(s, 0, 6, 18, W - 40, col); ctx.restore(); }
+  }
+  const pill = (g, x, y, w, h) => { const r = h / 2; g.beginPath(); g.moveTo(x + r, y); g.arc(x + w - r, y + r, r, -Math.PI / 2, Math.PI / 2); g.arc(x + r, y + r, r, Math.PI / 2, Math.PI * 1.5); g.closePath(); };
+  function drawDial() {
+    const x = W / 2, y = L.dialY, r = L.dialR, f = R.spec(S.floor), done = clamp(1 - shownLeft / f.quota, 0, 1);
+    ctx.save(); ctx.translate(x, y); ctx.lineCap = 'butt';
+    ctx.fillStyle = C.ink; ctx.beginPath(); ctx.arc(0, 0, r + 2, Math.PI, 0); ctx.lineTo(r + 2, 5); ctx.lineTo(-r - 2, 5); ctx.fill();
+    ctx.strokeStyle = '#4a3d78'; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(0, 0, r - 3, Math.PI, 0); ctx.stroke();
+    if (done > 0) { ctx.strokeStyle = C.gold; ctx.beginPath(); ctx.arc(0, 0, r - 3, Math.PI, Math.PI * (1 + done)); ctx.stroke(); }
+    ctx.fillStyle = C.jade; ctx.beginPath(); ctx.arc(0, 0, r - 8, Math.PI, 0); ctx.fill(); ctx.save(); ctx.beginPath(); ctx.arc(0, 0, r - 8, Math.PI, 0); ctx.clip(); A.rays(ctx, 0, 0, r, 7, C.ray, Math.PI, TAU); ctx.restore();
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 2; const at = (n) => Math.PI + Math.PI * (((n - 1) % 9) + 0.5) / 9; for (let i = 1; i <= 9; i++) { const a = at(i); ctx.beginPath(); ctx.moveTo(Math.cos(a) * (r - 14), Math.sin(a) * (r - 14)); ctx.lineTo(Math.cos(a) * (r - 9), Math.sin(a) * (r - 9)); ctx.stroke(); }
+    ctx.lineCap = 'round'; const a = at(needle); for (const [w, c] of [[7, C.ink], [3.4, C.gold]]) { ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * (r - 13), Math.sin(a) * (r - 13)); ctx.stroke(); }
+    ctx.beginPath(); ctx.arc(0, 0, 6.5, 0, TAU); ctx.fillStyle = C.gold; ctx.fill(); ctx.strokeStyle = C.ink; ctx.lineWidth = 2; ctx.stroke(); ctx.fillStyle = C.gold; ctx.fillRect(-r - 5, 3, r * 2 + 10, 3); ctx.restore();
+    const side = Math.min((r + W / 2 - 10) / 2 + 4, r + 90), h = Math.min(30, r * 0.62), ty = y - h - 17;
+    for (const [s, n, l] of [[-1, String(lift && lift.t > 0.2 ? lift.to : S.floor), 'Floor'], [1, String(shownLeft), 'to go']]) { A.deco(ctx, n, x + s * side, ty, h, { col: C.gold, under: C.ink, halo: 10 }); text(l, x + s * side, y + 2, 16, C.cream); }
+  }
+  /* the lift doors between floors */
+  function drawLift() {
+    const t = lift.t, k = t < 0.34 ? out(t / 0.34) : t < 0.72 ? 1 : 1 - inOut(clamp((t - 0.72) / 0.36, 0, 1)), y0 = L.dialY + 7, h = H - y0; if (k <= 0) return;
+    ctx.save(); ctx.beginPath(); ctx.rect(0, y0, W, h); ctx.clip();
+    for (const s of [-1, 1]) {
+      ctx.save(); ctx.translate(W / 2 + s * (1 - k) * W / 2, y0); ctx.scale(s, 1); const w = W / 2;
+      ctx.fillStyle = C.jade; ctx.fillRect(0, 0, w, h); A.rays(ctx, 0, h * 0.5, Math.hypot(w, h), 9, C.ray, -Math.PI / 2, Math.PI / 2);
+      ctx.fillStyle = C.ink; ctx.fillRect(0, 0, 9, h); ctx.fillStyle = C.gold; ctx.fillRect(0, 0, 7, h);
+      ctx.strokeStyle = C.gold; for (const [i, lw] of [[18, 5], [27, 2], [33, 2]]) { ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(i, i); ctx.lineTo(w - i - 20, i); ctx.lineTo(w - i - 20, i + 24); ctx.lineTo(w - i, i + 24); ctx.lineTo(w - i, h - i - 24); ctx.lineTo(w - i - 20, h - i - 24); ctx.lineTo(w - i - 20, h - i); ctx.lineTo(i, h - i); ctx.closePath(); ctx.stroke(); }
+      ctx.restore();
+    }
+    if (k > 0.6) {
+      const a = (k - 0.6) / 0.4, cy = y0 + h * 0.5; ctx.globalAlpha = a; ctx.translate(W / 2, cy); const s = 0.9 + 0.1 * a; ctx.scale(s, s); plaque(-118, -66, 236, 132);
+      A.deco(ctx, 'FLOOR ' + lift.to, 0, -44, 50, { col: C.gold }); text('Floor ' + lift.from + ' cleared  +50', 0, 34, 18, C.cream);
+    }
+    ctx.restore();
+  }
+  function plaque(x, y, w, h, fill, step) {       // stepped Deco panel
+    const p = (i) => { const s = step || 12; ctx.beginPath(); ctx.moveTo(x + i + s, y + i); ctx.lineTo(x + w - i - s, y + i); ctx.lineTo(x + w - i - s, y + i + s); ctx.lineTo(x + w - i, y + i + s); ctx.lineTo(x + w - i, y + h - i - s); ctx.lineTo(x + w - i - s, y + h - i - s); ctx.lineTo(x + w - i - s, y + h - i); ctx.lineTo(x + i + s, y + h - i); ctx.lineTo(x + i + s, y + h - i - s); ctx.lineTo(x + i, y + h - i - s); ctx.lineTo(x + i, y + i + s); ctx.lineTo(x + i + s, y + i + s); ctx.closePath(); };
+    ctx.lineJoin = 'miter'; p(-3); ctx.fillStyle = C.ink; ctx.fill(); p(0); ctx.fillStyle = C.gold; ctx.fill(); p(4); ctx.fillStyle = fill || C.ink; ctx.fill(); p(8); ctx.strokeStyle = C.gold; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+
+  /* ---------- the four rules, with a picture each ---------- */
+  const RULES = ['Tap a side to step. Everyone moves when you do.', 'Step beside an elephant and it bolts away from you.', 'Send elephants out of the doors. Bowl over the peacocks.', 'Lose all three cheeses and it is bedtime.'];
+  const icons = [
+    () => { A.mouse(ctx, { face: 1, sway: 0 }); ctx.strokeStyle = C.gold; ctx.lineWidth = 7; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); ctx.moveTo(34, -10); ctx.lineTo(46, 4); ctx.lineTo(34, 18); ctx.stroke(); },
+    () => A.elephant(ctx, { face: 1, outfit: 0, sway: 0, look: { x: -1, y: 0.4 }, scare: 0.9, run: 1.2, blink: 0 }),
+    () => A.peacock(ctx, { type: 'steward', pose: 'go', sway: 0 }),
+    () => { ctx.scale(1.5, 1.5); A.cheese(ctx, true); }];
+  const ruleLines = (w, size) => { ctx.font = `600 ${size}px ${FONT}`; return RULES.map((r) => { const o = []; let l = ''; for (const wd of r.split(' ')) { const n = l ? l + ' ' + wd : wd; if (l && ctx.measureText(n).width > w) { o.push(l); l = wd; } else l = n; } o.push(l); return o; }); };
+  function drawRules(x, y, w, size, gap) {         // returns the height used; y < 0 only measures
+    const ls = ruleLines(w - 46, size), lh = size * 1.16, at = y; let h = 0;
+    ls.forEach((l, i) => { const row = Math.max(34, l.length * lh) + gap; if (at >= 0) { put(x + 18, at + h + (row - gap) / 2, 38, icons[i]); l.forEach((s, j) => text(s, x + 46, at + h + (row - gap) / 2 + (j - (l.length - 1) / 2) * lh + size * 0.34, size, C.cream, 'left')); } h += row; });
+    return h - gap;
+  }
+
+  function drawTitle() {
+    ctx.fillStyle = C.wall; ctx.fillRect(0, 0, W, H); A.scallops(ctx, 0, 0, W, H, 38, C.scallop);
+    const top = ST + (H > 780 ? 30 : 16), bot = H - SB - (SB ? 4 : 18), avail = bot - top, small = avail < 700;
+    const hT = Math.min((W - 56) / 3.78, avail * 0.105, 104), t2 = top + hT + hT * 0.17, tEnd = t2 + hT;
+    A.deco(ctx, 'TUSK', W / 2, top, hT, { col: C.gold, under: C.ink, halo: 13 }); A.deco(ctx, 'WHISKER', W / 2, t2, hT, { col: C.gold, under: C.ink, halo: 13 });
+    const rw = Math.min(W - 40, 360), size = small ? 16 : 17, gap = small ? 3 : 8, rh = drawRules(0, -1, rw, size, gap), best = kit.best();
+    const tapH = 25, tapY = bot - tapH - (best ? 34 : 10), ry = tapY - rh - (small ? 22 : 34);
+    // the doorway scene fills what is left
+    const y1 = tEnd + hT * 0.2, floorY = ry - (small ? 14 : 24), marble = clamp((floorY - y1) * 0.16, 22, 44), base = floorY - marble, dh = base - y1, dw = Math.min(W * 0.86, dh * 1.45);
+    ctx.save(); ctx.translate(W / 2, base); A.doorway(ctx, dw, dh, false); ctx.restore();
+    ctx.fillStyle = C.ink; ctx.fillRect(0, base - 2, W, marble + 4); ctx.fillStyle = C.gold; ctx.fillRect(0, base, W, marble);
+    ctx.fillStyle = C.light; ctx.fillRect(0, base + 3, W, marble - 6); ctx.fillStyle = C.dark; for (let i = -6; i < 7; i += 2) { const a = W / 2 + i * W / 9, b = W / 2 + (i + 1) * W / 9; ctx.beginPath(); ctx.moveTo(W / 2 + (a - W / 2) * 0.86, base + 3); ctx.lineTo(W / 2 + (b - W / 2) * 0.86, base + 3); ctx.lineTo(b, base + marble - 3); ctx.lineTo(a, base + marble - 3); ctx.fill(); }
+    // the mouse patrols; the elephants cannot look away
+    const cyc = clock % 9, u = cyc < 4.5 ? inOut(clamp(cyc / 3, 0, 1)) : 1 - inOut(clamp((cyc - 4.5) / 3, 0, 1)), moving = (cyc < 3) || (cyc > 4.5 && cyc < 7.5), mx = lerp(W * 0.15, W * 0.85, u), hopM = moving ? Math.abs(Math.sin(clock * 11)) * 7 : 0;
+    const sq = (cyc > 3.4 && cyc < 4) || (cyc > 7.9 && cyc < 8.5), fright = sq ? 1 : 0.22;
+    const guest = (gx, s, o, ph) => { const dx = mx - gx, jump = sq ? Math.abs(Math.sin((cyc % 4.5) * 10)) * 6 : 0; put(gx, base + marble * 0.18 - s * 0.41, s, () => { A.shadow(ctx, 31, 41); ctx.translate(0, -jump); A.elephant(ctx, { face: 2, outfit: o, sway: beat(ph), look: { x: clamp(dx / (W * 0.3), -1, 1), y: 0.7 }, scare: fright, run: null, blink: (clock + ph * 3) % 3.7 < 0.12 ? 1 : 0 }); }); };
+    const gs = Math.min(dh * 0.9, W * 0.6), go = Math.min(gs * 0.66, W / 2 - gs * 0.27); guest(W / 2 - go, gs * 0.6, 1, 0.5); guest(W / 2 + go, gs * 0.6, 3, 0.9); guest(W / 2, gs, 0, 0);
+    const ms = clamp(gs * 0.5, 54, 110); put(mx, base + marble * 0.72 - ms * 0.21, ms, () => { A.shadow(ctx, 20, 21); ctx.translate(0, -hopM - (sq ? 4 : 0)); A.mouse(ctx, { face: moving ? (cyc < 4.5 ? 1 : 3) : 2, sway: Math.sin(clock * 4), look: { x: 0, y: 0 } }); });
+    if (sq) { ctx.strokeStyle = C.gold; ctx.lineWidth = 3; ctx.lineCap = 'round'; for (const s of [-1, 1]) for (const q of [-0.5, 0, 0.5]) { ctx.beginPath(); ctx.moveTo(mx + s * ms * 0.34, base + marble * 0.4 - ms * 0.3 + q * 10); ctx.lineTo(mx + s * ms * 0.48, base + marble * 0.4 - ms * 0.3 + q * 24); ctx.stroke(); } }
+    drawRules((W - rw) / 2, ry, rw, size, gap);
+    const tw = A.decoWidth('TAP TO START', tapH) + 56, beatS = 1 + 0.025 * Math.sin(clock * 3.6); ctx.save(); ctx.translate(W / 2, tapY + tapH / 2); ctx.scale(beatS, beatS); plaque(-tw / 2, -tapH / 2 - 11, tw, tapH + 22, C.ink, 7); A.deco(ctx, 'TAP TO START', 0, -tapH / 2, tapH, { col: C.gold }); ctx.restore();
+    if (best) text('Best ' + commas(best), W / 2, bot + 2, 16, C.cream);
+  }
+  function drawPaused() {
+    const k = out(clamp(modeT / 0.18, 0, 1)); ctx.fillStyle = `rgba(44,35,80,${0.62 * k})`; ctx.fillRect(0, 0, W, H);
+    const w = Math.min(W - 32, 340), size = 16, rh = drawRules(0, -1, w - 48, size, 8), h = rh + 176, x = (W - w) / 2, y = (H - h) / 2 + (1 - k) * 14; ctx.save(); ctx.globalAlpha = k; plaque(x, y, w, h, C.plum);
+    A.deco(ctx, 'PAUSED', W / 2, y + 30, 44, { col: C.gold, under: C.ink, halo: 12 }); drawRules(x + 24, y + 96, w - 48, size, 8); A.deco(ctx, 'TAP TO CARRY ON', W / 2, y + h - 52, 20, { col: C.cream }); ctx.restore();
+  }
+  function drawOver() {
+    const k = out(clamp(modeT / 0.4, 0, 1)); ctx.fillStyle = `rgba(64,24,84,${0.84 * k})`; ctx.fillRect(0, 0, W, H);
+    const w = Math.min(W - 32, 350), h = Math.min(480, H - ST - SB - 40), x = (W - w) / 2, y = ST + (H - ST - SB - h) / 2 + (1 - back(clamp(modeT / 0.45, 0, 1))) * 60, q = h / 480; ctx.save(); ctx.globalAlpha = k;
+    plaque(x, y, w, h, C.plum); const cx = W / 2;
+    A.deco(ctx, 'BEDTIME', cx, y + 30 * q, 52 * q, { col: C.gold, under: C.ink, halo: 12 });
+    put(cx + 4, y + 176 * q, 92 * q, () => A.bed(ctx, clock));
+    for (let i = 0; i < 3; i++) { const u = (clock * 0.35 + i / 3) % 1; ctx.save(); ctx.globalAlpha = k * Math.sin(u * Math.PI); A.deco(ctx, 'Z', cx - 18 * q + u * 46 + Math.sin(u * 7) * 5, y + (136 - u * 36) * q, (9 + u * 9) * q, { col: C.cream }); ctx.restore(); }
+    const shown = Math.round(over.score * out(clamp((modeT - 0.2) / 0.5, 0, 1))); A.deco(ctx, commas(shown), cx, y + 240 * q, 62 * q, { col: C.gold, under: C.ink, halo: 12 });
+    if (newBest) { const s = 1 + 0.05 * Math.sin(clock * 6); ctx.save(); ctx.translate(cx, y + 334 * q); ctx.scale(s, s); text('A new best!', 0, 0, 21, '#ffd873'); ctx.restore(); } else text('Best ' + commas(kit.best()), cx, y + 334 * q, 19, C.cream);
+    ctx.fillStyle = C.gold; ctx.fillRect(x + 34, y + 350 * q, w - 68, 1.2);
+    for (const [s, n, l] of [[-1, String(over.floor), 'Floor reached'], [1, String(over.step), 'Best single step']]) { A.deco(ctx, n, cx + s * w * 0.23, y + 364 * q, 28 * q, { col: C.cream }); text(l, cx + s * w * 0.23, y + 412 * q, 15, C.cream); }
+    ctx.globalAlpha = k * (modeT > 0.5 ? 0.75 + 0.25 * Math.sin(clock * 3.4) : 0.3); A.deco(ctx, 'TAP TO PLAY AGAIN', cx, y + h - 44 * q, 21 * q, { col: C.gold }); ctx.restore();
+  }
+
+  /* ================= go ================= */
+  ctx = kit.fitCanvas(cv, layout);
+  let last = 0;
+  function frame(t) { const dt = Math.min(0.05, (t - last) / 1000 || 0); last = t; update(dt); draw(); requestAnimationFrame(frame); }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- magenta ballroom wall -->
+  <rect width="512" height="512" fill="#a3195b"/>
+  <!-- stepped doorway: gold rim, jade sunburst inside -->
+  <path d="M22 512V150H66V88H112V30H400V88H446V150H490V512Z" fill="#f2b632"/>
+  <clipPath id="door"><path d="M40 512V168H84V106H130V48H382V106H428V168H472V512Z"/></clipPath>
+  <g clip-path="url(#door)">
+    <rect width="512" height="512" fill="#2bb3a6"/>
+    <path d="M256 430L-364 430L-343 270ZM256 430L-281 120L-182 -8ZM256 430L-54 -107L96 -169ZM256 430L256 -190L416 -169ZM256 430L566 -107L694 -8ZM256 430L793 120L855 270Z" fill="#5fd0bf"/>
+  </g>
+  <!-- marble floor -->
+  <path d="M40 430H472V512H40Z" fill="#fbf3e2"/>
+  <path d="M40 430H472V440H40Z" fill="#f2b632"/>
+  <!-- ears -->
+  <g stroke="#2c2350" stroke-width="9" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M190 164C150 116 74 128 64 196C56 256 84 326 128 338C160 346 186 316 196 284Z" fill="#6f7fa8"/>
+    <path d="M322 164C362 116 438 128 448 196C456 256 428 326 384 338C352 346 326 316 316 284Z" fill="#6f7fa8"/>
+    <path d="M180 188C150 158 102 168 96 208C92 252 110 298 134 304C156 308 172 288 180 266Z" fill="#f08aa0" stroke="none"/>
+    <path d="M332 188C362 158 410 168 416 208C420 252 402 298 378 304C356 308 340 288 332 266Z" fill="#f08aa0" stroke="none"/>
+    <!-- tusks -->
+    <path d="M196 306C186 342 160 366 132 364C150 384 208 380 226 322Z" fill="#fffaf0"/>
+    <path d="M316 306C326 342 352 366 380 364C362 384 304 380 286 322Z" fill="#fffaf0"/>
+    <!-- head -->
+    <path d="M256 98C312 98 344 140 342 200C341 252 326 306 300 330H212C186 306 171 252 170 200C168 140 200 98 256 98Z" fill="#8494bd"/>
+  </g>
+  <!-- top hat, tipped by the fright -->
+  <g transform="rotate(-9 256 120)" stroke="#2c2350" stroke-width="9" stroke-linejoin="round">
+    <path d="M200 118L192 22C230 12 282 12 320 22L312 118Z" fill="#4a3580"/>
+    <path d="M198 92L200 118H312L314 92C280 100 232 100 198 92Z" fill="#f47b20"/>
+    <path d="M160 122C200 104 312 104 352 122C348 140 164 140 160 122Z" fill="#4a3580"/>
+  </g>
+  <!-- startled eyes looking down -->
+  <g stroke="#2c2350" stroke-width="7">
+    <circle cx="210" cy="232" r="27" fill="#fffaf0"/>
+    <circle cx="302" cy="232" r="27" fill="#fffaf0"/>
+  </g>
+  <circle cx="302" cy="232" r="35" fill="none" stroke="#f2b632" stroke-width="10"/>
+  <circle cx="215" cy="244" r="12" fill="#2c2350"/>
+  <circle cx="297" cy="244" r="12" fill="#2c2350"/>
+  <!-- trunk whipped up and away -->
+  <path d="M256 296C256 372 322 396 368 380C420 362 428 316 404 296" fill="none" stroke="#2c2350" stroke-width="68" stroke-linecap="round"/>
+  <path d="M256 276C256 372 322 396 368 380C420 362 428 316 404 296" fill="none" stroke="#8494bd" stroke-width="50" stroke-linecap="round"/>
+  <!-- mouse -->
+  <g stroke="#2c2350" stroke-width="8" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M128 480C70 500 60 450 88 438" fill="none" stroke="#f08aa0" stroke-width="9"/>
+    <circle cx="150" cy="404" r="25" fill="#f08aa0"/>
+    <circle cx="206" cy="396" r="25" fill="#f08aa0"/>
+    <path d="M122 484C112 432 150 408 190 412C228 416 252 446 262 466C250 484 220 490 200 490H130Z" fill="#fffaf0"/>
+  </g>
+  <circle cx="210" cy="446" r="8" fill="#2c2350"/>
+  <circle cx="260" cy="467" r="9" fill="#a3195b"/>
+</svg>
