@@ -210,5 +210,15 @@
     "added": "2026-12-21",
     "accent": "#a3195b",
     "status": "built"
+  },
+  {
+    "slug": "pitchposy",
+    "name": "Pitchposy",
+    "tagline": "Set the top of the arc. Drop a flower in every vase.",
+    "genre": "arc-lob flower tossing",
+    "bundleId": "com.thomaslucido.pitchposy",
+    "added": "2026-12-26",
+    "accent": "#6fa392",
+    "status": "built"
   }
 ]

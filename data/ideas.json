@@ -198,5 +198,15 @@
     "slug": "tuskwhisker",
     "status": "built",
     "why": "First turn-based tactics game and first Art Deco look in the studio. QA found no code bugs; its one blocker was store copy that oversold the chain, fixed by the orchestrator. Orchestrator also used the shorter-run peacock tuning because simulated good runs were about 19 minutes; now roughly 10."
+  },
+  {
+    "date": "2026-12-26",
+    "trend": "artillery-style lob aiming",
+    "evidence": "Weak: scout 2026-12-26 trend #3, from the single 2026-12-03 snapshot (Tank Busters #37, Warline #51 US top free); no movement measurable.",
+    "concept": "Touch the sky to place the highest point of a throw and a painted pangolin flicks a flower through it into blue and white vases before their paint drains. Higher throws bloom wider and score up to triple. The painted guide shortens each plate until only the rise shows. One basket of flowers is ammo and lives; full vases give theirs back plus one.",
+    "name": "Pitchposy",
+    "slug": "pitchposy",
+    "status": "built",
+    "why": "QA PASS first round (validate OK, playtest PASS ~61fps). Lob aiming is a new verb for the studio, and placing the peak instead of pulling back keeps it clear of Bank Shot. Celadon and cobalt porcelain is a new look. Designer dropped the names Lumpington, Wontoss and Lobbelia as too close to existing games. Orchestrator moved the teaching finger to match the real touch offset."
   }
 ]
