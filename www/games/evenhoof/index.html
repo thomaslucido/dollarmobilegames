@@ -1,0 +1,953 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Evenhoof</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#a4332a;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;touch-action:none}
+  .probe{position:fixed;left:0;top:0;width:0;visibility:hidden;pointer-events:none}
+  #pt{height:var(--safe-top,0px)} #pb{height:var(--safe-bottom,0px)}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Evenhoof, a card solitaire played on a seesaw"></canvas>
+<div id="pt" class="probe"></div><div id="pb" class="probe"></div>
+<script src="../../shared/game-kit.js"></script>
+<script>
+(function () {
+  'use strict';
+  /*RULES>*/
+  // ==================================================================================
+  // THE RULES. No drawing, no DOM, no clock: play, the demo and the tests all go through
+  // step(state, dt, action). It returns the list of things that happened, for the drawing.
+  //   actions: { type:'play', card, end }   end is -1 (left) or 1 (right)
+  //            { type:'undo' }   { type:'pay' }
+  // ==================================================================================
+  const Rules = (function () {
+    const SEATS = 4, MAXD = 9, START = 12, MAXA = 20, STUCK = 1.2, DEAL = 1.2, CLEAR = 1.15, FIRST = 4;
+    const BAG = [3, 3, 4, 4, 4, 5, 5, 6];
+    const A7 = [0, 2, 4, 6, 8, 10, 12], B6 = [1, 3, 5, 7, 9, 11], W6 = [0, 2, 4, 8, 10, 12];
+    const LAYOUTS = [
+      { name: 'Fence', rows: [B6, B6, B6] },
+      { name: 'Hayloft', rows: [A7, B6, W6] },
+      { name: 'Gate', rows: [A7, W6, [0, 2, 10, 12], [0, 2, 6, 10, 12]] },
+      { name: 'Ridge', rows: [[2, 4, 6, 8, 10], B6, A7, B6] },
+      { name: 'Wings', rows: [A7, A7, [1, 3, 9, 11], W6] },
+      { name: 'Market', rows: [A7, B6, A7, B6] }
+    ];
+    const goatSecs = (y) => (y <= 9 ? 8.8 - 0.8 * (y - 1) : y <= 15 ? 2.4 - 0.15 * (y - 9) : Math.max(0.8, 1.5 - 0.05 * (y - 15)));
+    const sleepChance = (y) => (y < 3 ? 0 : Math.min(0.5, 0.12 * (y - 2)));
+    const points = (n) => 10 * n * n;
+    const grown = (n) => Math.min(4, Math.max(0, n - 2));
+
+    // Positions of a layout, back to front. over[i] lists the cards that lie on top of card i.
+    // Rows are 52 apart and cards 78 tall, so a card only ever touches the row right in front.
+    const PLACES = LAYOUTS.map((L) => {
+      const p = []; L.rows.forEach((r, row) => r.forEach((x) => p.push({ x, row })));
+      p.forEach((a) => { a.over = []; p.forEach((b, j) => { if (b.row === a.row + 1 && Math.abs(a.x - b.x) < 2) a.over.push(j); }); });
+      return p;
+    });
+
+    const pick = (a, rnd) => a[Math.floor(rnd() * a.length)];
+    function sizes(N, rnd) {
+      for (;;) { const g = []; let s = 0; while (s < N) { const k = pick(BAG, rnd); g.push(k); s += k; } if (s === N) return g; }
+    }
+    // one balanced group: weights and ends that stay legal all the way and only level on the last
+    function group(k, rnd) {
+      for (;;) {
+        const out = []; let d = 0, l = 0, r = 0, ok = true;
+        const put = (w, e) => { d -= e * w; if (e < 0) l++; else r++; out.push([w, e]); return Math.abs(d) <= MAXD && l <= SEATS && r <= SEATS; };
+        for (let i = 0; i < k - 1 && ok; i++) {
+          const w = 1 + Math.floor(rnd() * 9), side = rnd() < 0.5 ? -1 : 1;
+          ok = put(w, i && rnd() < 0.72 ? (d > 0 ? 1 : -1) : side) && d !== 0;
+        }
+        if (ok && put(Math.abs(d), d > 0 ? 1 : -1) && d === 0) return out;
+      }
+    }
+    function build(yard, li, rnd) {
+      const P = PLACES[li], N = P.length, cards = P.map((p) => ({ x: p.x, row: p.row, over: p.over, w: 0, sleep: false, up: true, ribbon: false, gone: false }));
+      const seq = []; sizes(N, rnd).forEach((k) => seq.push(...group(k, rnd)));
+      const sol = [], taken = new Array(N).fill(false);
+      for (const [w, end] of seq) {
+        const open = []; for (let i = 0; i < N; i++) if (!taken[i] && P[i].over.every((j) => taken[j])) open.push(i);
+        const i = pick(open, rnd); taken[i] = true; cards[i].w = w; sol.push({ card: i, end });
+      }
+      const covered = []; P.forEach((p, i) => { if (p.over.length) covered.push(i); });
+      for (const i of covered) if (rnd() < sleepChance(yard)) { cards[i].sleep = true; cards[i].up = false; }
+      if (yard >= 2) cards[pick(covered, rnd)].ribbon = true;
+      return { cards, sol };
+    }
+    // Replays a deal's own solution through step() below. True only if every plank levels.
+    function check(deal, yard) {
+      const s = blank(Math.random); s.yard = yard; s.apples = MAXA; s.cards = deal.cards.map((c) => ({ ...c })); s.sol = deal.sol;
+      for (const m of deal.sol) {
+        const ev = step(s, 0, { type: 'play', card: m.card, end: m.end });
+        if (!ev.some((e) => e.k === 'play')) return false;
+      }
+      return s.clearT > 0 && s.wasClean && s.apples === MAXA && !s.over;
+    }
+    let redeals = 0;
+    function makeDeal(yard, li, rnd) { for (;;) { const d = build(yard, li, rnd); if (check(d, yard)) return d; redeals++; } }
+
+    function blank(rnd) {
+      return { rnd, yard: 0, layout: -1, cards: [], sol: [], seats: { '-1': [], 1: [] }, d: 0, apples: START, score: 0, bangs: 0, last: null,
+        goat: 0, stuckT: 0, dealT: 0, clearT: 0, over: false, longest: 0, wasClean: false, cleans: 0, plays: 0 };
+    }
+    function newRun(rnd) { const s = blank(rnd || Math.random); s.goat = -FIRST / goatSecs(1); deal(s); return s; }
+    function deal(s) {
+      s.yard++;
+      let li = s.yard - 1;
+      if (li > 5) do li = 1 + Math.floor(s.rnd() * 5); while (li === s.layout);
+      s.layout = li;
+      const D = makeDeal(s.yard, li, s.rnd); s.cards = D.cards; s.sol = D.sol;
+      s.dealT = DEAL; s.clearT = 0; s.last = null; s.bangs = 0; s.stuckT = 0; s.wasClean = false; s.plays = 0;
+    }
+    const isFree = (s, i) => !s.cards[i].gone && s.cards[i].over.every((j) => s.cards[j].gone);
+    const result = (s, i, end) => s.d - end * s.cards[i].w;      // the new left-minus-right difference
+    // what would happen: 'full' | 'heavy' | 'level' | 'ok'
+    function preview(s, i, end) {
+      if (s.seats[end].length >= SEATS) return 'full';
+      const d = result(s, i, end); return Math.abs(d) > MAXD ? 'heavy' : d === 0 ? 'level' : 'ok';
+    }
+    const aboard = (s) => s.seats[-1].length + s.seats[1].length;
+    const left = (s) => s.cards.reduce((n, c) => n + (c.gone ? 0 : 1), 0);
+    const total = (s, end) => s.seats[end].reduce((n, i) => n + s.cards[i].w, 0);
+    const ribboned = (s) => [...s.seats[-1], ...s.seats[1]].some((i) => s.cards[i].ribbon);
+    const cost = (s) => Math.min(5, Math.abs(s.d));
+    const canPay = (s) => !s.over && !s.clearT && s.d !== 0 && s.apples - cost(s) >= 1;
+    function stuck(s) {
+      if (s.d === 0) return false;
+      for (let i = 0; i < s.cards.length; i++) if (isFree(s, i)) for (const e of [-1, 1]) { const p = preview(s, i, e); if (p === 'ok' || p === 'level') return false; }
+      return true;
+    }
+    function lose(s, n, ev) { s.apples = Math.max(0, s.apples - n); if (!s.apples && !s.over) { s.over = true; ev.push({ k: 'over' }); } }
+    function empty(s) { const ids = [...s.seats[-1], ...s.seats[1]]; s.seats = { '-1': [], 1: [] }; s.d = 0; s.bangs = 0; s.last = null; s.stuckT = 0; return ids; }
+    function finish(s, clean, ev) {
+      if (s.over || left(s)) return;
+      s.clearT = CLEAR; s.wasClean = clean;
+      let pts = 0, before = s.apples;
+      if (clean) { pts = 50 * s.yard; s.score += pts; s.cleans++; s.apples = Math.min(MAXA, s.apples + 3); }
+      ev.push({ k: 'yard', clean, pts, yard: s.yard, grow: s.apples - before });
+    }
+    function settle(s, early, ev) {
+      const amt = cost(s), ids = empty(s), pts = 5 * ids.length;
+      s.score += pts; ev.push({ k: 'pay', amt, ids, pts, early });
+      lose(s, amt, ev); finish(s, false, ev);
+    }
+    function wake(s, ev) { s.cards.forEach((c, i) => { if (!c.up && isFree(s, i)) { c.up = true; ev.push({ k: 'wake', i }); } }); }
+
+    function act(s, a, ev) {
+      if (s.clearT > 0) return;
+      if (a.type === 'play') {
+        const i = a.card, end = a.end < 0 ? -1 : 1, c = s.cards[i];
+        if (!c || !isFree(s, i)) return;
+        s.dealT = 0;
+        const p = preview(s, i, end);
+        if (p === 'full') { ev.push({ k: 'full', i, end }); return; }
+        if (p === 'heavy') { const n = 2 + s.bangs++; ev.push({ k: 'bang', i, end, lost: Math.min(n, s.apples) }); lose(s, n, ev); return; }
+        s.d = result(s, i, end); c.gone = true; s.seats[end].push(i); s.last = { i, end }; s.stuckT = 0; s.plays++;
+        ev.push({ k: 'play', i, end, seat: s.seats[end].length - 1, d: s.d, w: c.w });
+        wake(s, ev);
+        const n = aboard(s);
+        if (s.d === 0 && n >= 2) {
+          const rib = ribboned(s), ids = empty(s), before = s.apples, pts = points(n) * (rib ? 2 : 1);
+          s.score += pts; s.apples = Math.min(MAXA, s.apples + grown(n) + (rib ? 1 : 0)); s.longest = Math.max(s.longest, n);
+          ev.push({ k: 'level', ids, n, pts, rib, end, grow: s.apples - before });
+          finish(s, true, ev);
+        }
+      } else if (a.type === 'undo' && s.last) {
+        const { i, end } = s.last, c = s.cards[i];
+        s.seats[end].pop(); c.gone = false; s.d += end * c.w; s.plays--; s.last = null; s.stuckT = 0;
+        ev.push({ k: 'undo', i, end, d: s.d });
+      } else if (a.type === 'pay' && canPay(s)) settle(s, true, ev);
+    }
+    function step(s, dt, a) {
+      const ev = [];
+      if (s.over) return ev;
+      if (a) act(s, a, ev);                                       // a level counts before the goat's bite
+      if (s.over || dt <= 0) return ev;
+      if (s.clearT > 0) { s.clearT -= dt; if (s.clearT <= 0) { deal(s); ev.push({ k: 'deal' }); } return ev; }
+      if (s.dealT > 0) { s.dealT -= dt; return ev; }
+      s.goat += dt / goatSecs(s.yard);
+      while (s.goat >= 1 && !s.over) { s.goat -= 1; ev.push({ k: 'bite' }); lose(s, 1, ev); }
+      if (s.over) return ev;
+      if (stuck(s)) { if (!s.stuckT) ev.push({ k: 'stuck', amt: cost(s) }); s.stuckT += dt; if (s.stuckT >= STUCK) settle(s, false, ev); }
+      else s.stuckT = 0;
+      return ev;
+    }
+    return { SEATS, MAXD, MAXA, START, DEAL, CLEAR, LAYOUTS, goatSecs, sleepChance, points, grown, build, check, makeDeal, newRun, step, isFree, preview, result, aboard, left, total, ribboned, cost, canPay, stuck, redeals: () => redeals };
+  })();
+  /*<RULES*/
+
+  // ==================================================================================
+  // THE BRUSH. Everything is made from one mark: a fat comma that ends in a point.
+  // ==================================================================================
+  const C = { barn: '#a4332a', sun: '#bb4a36', frame: '#7f231d', cream: '#f6ead0', edge: '#dcc79c', blue: '#2f5d86', spruce: '#1f4d43', leaf: '#3f7a5f',
+    mustard: '#e6ab3c', pink: '#f2a79b', pinkD: '#d97f75', ink: '#2b1d1a', apple: '#c8372b', goat: '#5a3a2c', sky: '#7fa9c9', tan: '#c98f5e', orange: '#e58f3a' };
+  const THEMES = [
+    { ground: C.barn, disc: C.sun, frame: C.frame, meadow: C.spruce, tuft: C.leaf, pivot: C.blue, spray: '#c65b45' },
+    { ground: C.spruce, disc: '#2b6155', frame: '#143a32', meadow: C.leaf, tuft: '#5a9678', pivot: C.blue, spray: '#3f7a5f' },
+    { ground: '#244a6b', disc: '#30608a', frame: '#17334c', meadow: C.spruce, tuft: C.leaf, pivot: C.mustard, spray: '#4478a3' }
+  ];
+  const SANS = '"Avenir Next Condensed","Arial Narrow",sans-serif';
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v), lerp = (a, b, t) => a + (b - a) * t;
+  const ease = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }, backOut = (t) => { t = clamp(t, 0, 1) - 1; return Math.max(0, 1 + t * t * (2.7 * t + 1.7)); };
+  const COMMA = new Path2D('M0 0C5 -13 15 -27 13 -43C11 -58 -11 -58 -13 -43C-14 -30 -7 -14 0 0Z');   // tail at the origin, head pointing up
+  const P2 = new Map(); const path = (d) => { let p = P2.get(d); if (!p) P2.set(d, p = new Path2D(d)); return p; };
+  const F = (g, d, c) => { g.fillStyle = c; g.fill(path(d)); };
+  const L = (g, d, c, w) => { g.strokeStyle = c; g.lineWidth = w; g.lineCap = 'round'; g.lineJoin = 'round'; g.stroke(path(d)); };
+  const dot = (g, x, y, r, c) => { g.fillStyle = c; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); };
+  const oval = (g, x, y, rx, ry, c, a) => { g.fillStyle = c; g.beginPath(); g.ellipse(x, y, rx, ry, a || 0, 0, 7); g.fill(); };
+  const K = (g, x, y, deg, s, c, sx) => { g.save(); g.translate(x, y); g.rotate(deg * Math.PI / 180); g.scale(s * (sx || 1), s); g.fillStyle = c; g.fill(COMMA); g.restore(); };
+  const box = (g, x, y, w, h, r) => { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); };
+  function flower(g, x, y, r, petal, heart, n, rot) {
+    n = n || 6; for (let i = 0; i < n; i++) K(g, x, y, (rot || 0) + i * 360 / n, r / 54, petal, n > 6 ? 0.85 : 1.1);
+    dot(g, x, y, r * 0.3, heart);
+  }
+  // a spray of leaves around a stem, growing up from (x,y)
+  function sprig(g, x, y, deg, s, leaf, tip, heart) {
+    g.save(); g.translate(x, y); g.rotate(deg * Math.PI / 180); g.scale(s, s);
+    L(g, 'M0 0C4 -30 -4 -60 0 -96', leaf, 5);
+    [[-14, 62, .62], [-34, 56, .56], [-54, 50, .48], [-72, 44, .38]].forEach(([yy, a, k]) => { K(g, 0, yy, a, k, leaf); K(g, 0, yy, -a, k, leaf); });
+    if (tip) flower(g, 0, -104, 24, tip, heart, 6, 0);
+    g.restore();
+  }
+
+  // ---- brushed lettering: every glyph is a few strokes that start fat and thin out ----
+  const O1 = [38, 3, 21, 9, 10, 27, 6, 50, 10, 73, 21, 91, 38, 97], O2 = [38, 3, 55, 9, 66, 27, 70, 50, 66, 73, 55, 91, 38, 97];
+  const GLYPH = {
+    A: [72, [35, 3, 21, 48, 6, 97], [37, 3, 51, 48, 67, 97], [18, 65, 54, 65]], B: [62, [11, 3, 11, 97], [11, 7, 42, 7, 50, 26, 38, 45, 12, 49], [12, 49, 48, 52, 57, 72, 44, 93, 11, 94]],
+    C: [64, [59, 17, 40, 3, 16, 17, 7, 50, 16, 83, 38, 97, 60, 83]], D: [68, [11, 3, 11, 97], [11, 7, 44, 12, 62, 36, 61, 66, 44, 90, 11, 94]],
+    E: [58, [11, 3, 11, 97], [11, 8, 52, 7], [11, 50, 46, 49], [11, 93, 54, 93]], F: [56, [11, 3, 11, 97], [11, 8, 52, 7], [11, 50, 45, 49]],
+    G: [70, [60, 17, 40, 3, 16, 17, 7, 50, 16, 83, 38, 97, 58, 86], [62, 97, 62, 56], [64, 56, 40, 56]], H: [66, [11, 3, 11, 97], [55, 3, 55, 97], [11, 51, 55, 49]],
+    I: [22, [11, 3, 11, 97]], J: [48, [37, 3, 37, 70, 26, 95, 6, 86]], K: [64, [11, 3, 11, 97], [57, 4, 36, 30, 13, 54], [27, 42, 42, 68, 60, 97]], L: [54, [11, 3, 11, 97], [11, 93, 50, 93]],
+    M: [84, [14, 3, 9, 97], [14, 3, 41, 66], [70, 3, 43, 66], [70, 3, 75, 97]], N: [70, [11, 3, 11, 97], [12, 3, 57, 97], [59, 3, 59, 97]], O: [76, O1, O2],
+    P: [60, [11, 3, 11, 97], [11, 7, 44, 9, 54, 30, 42, 51, 12, 55]], Q: [76, O1, O2, [44, 72, 68, 102]], R: [64, [11, 3, 11, 97], [11, 7, 44, 9, 54, 29, 42, 49, 12, 53], [30, 53, 44, 74, 60, 97]],
+    S: [60, [53, 15, 34, 3, 13, 12, 12, 34, 32, 48, 52, 64, 50, 87, 28, 97, 7, 85]], T: [62, [4, 7, 58, 7], [31, 7, 31, 97]], U: [68, [11, 3, 11, 58, 18, 87, 34, 96], [57, 3, 57, 58, 50, 87, 34, 96]],
+    V: [68, [6, 3, 20, 52, 34, 97], [62, 3, 48, 52, 34, 97]], W: [92, [6, 3, 14, 52, 24, 97], [46, 22, 36, 60, 25, 97], [46, 22, 56, 60, 67, 97], [86, 3, 78, 52, 68, 97]],
+    X: [66, [7, 3, 32, 48, 59, 97], [59, 3, 34, 48, 7, 97]], Y: [66, [6, 3, 19, 30, 33, 52], [60, 3, 47, 30, 33, 52], [33, 50, 33, 97]], Z: [62, [7, 7, 55, 7], [55, 7, 30, 52, 7, 93], [7, 93, 57, 93]],
+    0: [66, [33, 3, 19, 9, 9, 27, 6, 50, 9, 73, 19, 91, 33, 97], [33, 3, 47, 9, 57, 27, 60, 50, 57, 73, 47, 91, 33, 97]], 1: [42, [27, 4, 18, 17, 6, 26], [28, 3, 28, 97]], 2: [64, [8, 26, 18, 7, 38, 4, 54, 17, 50, 42, 30, 68, 8, 93], [8, 93, 58, 93]],
+    3: [62, [9, 13, 27, 3, 47, 11, 48, 32, 26, 47], [26, 47, 50, 54, 55, 76, 38, 96, 7, 87]], 4: [68, [42, 3, 24, 36, 6, 70], [6, 70, 63, 70], [47, 38, 47, 97]], 5: [62, [16, 7, 54, 7], [16, 7, 12, 46], [12, 46, 36, 38, 54, 54, 52, 82, 32, 97, 7, 88]],
+    6: [64, [50, 4, 24, 22, 8, 54, 12, 84, 32, 97, 53, 86, 55, 63, 38, 50, 19, 55, 9, 70]], 7: [60, [6, 7, 54, 7], [54, 7, 36, 48, 24, 97]], 8: [64, [32, 48, 12, 34, 15, 11, 32, 3, 49, 11, 52, 34, 32, 48, 10, 65, 11, 87, 32, 97, 53, 87, 54, 65, 32, 48]],
+    9: [64, [14, 96, 40, 78, 56, 46, 52, 16, 32, 3, 11, 14, 9, 37, 26, 50, 45, 45, 55, 30]], '+': [54, [27, 30, 27, 78], [5, 54, 49, 54]], '-': [44, [6, 54, 38, 54]], ',': [26, [15, 88, 8, 112]], '!': [26, [13, 3, 13, 66], [13, 90, 13, 96]], '×': [50, [8, 34, 42, 78], [42, 34, 8, 78]], ' ': [30]
+  };
+  function brush(pts, w0, w1) {
+    const q = [], n = pts.length / 2, at = (i) => { i = clamp(i, 0, n - 1); return [pts[i * 2], pts[i * 2 + 1]]; };
+    const per = n > 2 ? 8 : 6;
+    for (let i = 0; i < n - 1; i++) for (let k = 0; k < per + (i === n - 2 ? 1 : 0); k++) {
+      const t = k / per, [a, b, c, d] = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+      q.push([0, 1].map((m) => 0.5 * (2 * b[m] + (c[m] - a[m]) * t + (2 * a[m] - 5 * b[m] + 4 * c[m] - d[m]) * t * t + (3 * b[m] - a[m] - 3 * c[m] + d[m]) * t * t * t)));
+    }
+    const l = [], r = [], N = q.length; let a0 = 0, a1 = 0;
+    q.forEach((p, i) => {
+      const a = q[Math.max(0, i - 1)], b = q[Math.min(N - 1, i + 1)], an = Math.atan2(b[1] - a[1], b[0] - a[0]), w = lerp(w0, w1, i / (N - 1)) / 2;
+      if (!i) a0 = an; a1 = an; l.push([p[0] + Math.sin(an) * w, p[1] - Math.cos(an) * w]); r.push([p[0] - Math.sin(an) * w, p[1] + Math.cos(an) * w]);
+    });
+    const P = new Path2D(); P.moveTo(l[0][0], l[0][1]); l.forEach((p) => P.lineTo(p[0], p[1]));
+    P.arc(q[N - 1][0], q[N - 1][1], w1 / 2, a1 - Math.PI / 2, a1 + Math.PI / 2);
+    r.reverse().forEach((p) => P.lineTo(p[0], p[1])); P.arc(q[0][0], q[0][1], w0 / 2, a0 + Math.PI / 2, a0 + Math.PI * 1.5); P.closePath(); return P;
+  }
+  const inks = {}; const glyph = (ch) => inks[ch] || (inks[ch] = (GLYPH[ch] || GLYPH[' ']).slice(1).map((s) => brush(s, 21, 11)));
+  const GAP = 9;
+  const inkWidth = (s, h) => { let w = 0; for (const ch of s) w += (GLYPH[ch] || GLYPH[' '])[0] + GAP; return (w - GAP) * h / 100; };
+  // brushed text, y is the middle of the letters. align: -1 left, 0 centre, 1 right
+  function ink(g, s, x, y, h, col, align) {
+    s = String(s); const k = h / 100; g.save(); g.translate(x - inkWidth(s, h) * ((align || 0) + 1) / 2, y - h / 2); g.scale(k, k); g.fillStyle = col;
+    for (const ch of s) { for (const p of glyph(ch)) g.fill(p); g.translate((GLYPH[ch] || GLYPH[' '])[0] + GAP, 0); }
+    g.restore();
+  }
+  function say(g, s, x, y, size, col, align, max, weight) {
+    let w; do { g.font = (weight || 700) + ' ' + size + 'px ' + SANS; w = g.measureText(s).width; } while (max && w > max && (size -= 0.5) > 11);
+    g.textAlign = align < 0 ? 'left' : align > 0 ? 'right' : 'center'; g.textBaseline = 'middle'; g.fillStyle = col; g.fillText(s, x, y); return w;
+  }
+  const commas = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+$)/g, ',');
+
+  // ==================================================================================
+  // THE ANIMALS. Each is drawn in a 100 x 100 box, feet at y = 98, facing left.
+  // ==================================================================================
+  const NAMES = ['', 'mouse', 'hen', 'cat', 'goose', 'dog', 'sheep', 'pig', 'cow', 'horse'];
+  const SIZE = [0, 0.74, 0.8, 0.9, 0.92, 0.94, 0.96, 0.98, 1.04, 1.12];
+  const PATCH = ['', C.barn, C.spruce, C.blue, C.barn, C.spruce, C.blue, C.spruce, C.mustard, C.barn];
+  const DRAW = {
+    mouse(g) {
+      L(g, 'M80 88C104 92 108 64 94 54C84 47 75 56 82 63', C.pinkD, 5);
+      F(g, 'M4 82C12 62 34 46 58 48C82 50 94 72 88 88C84 97 70 98 56 98L24 98C12 97 2 92 4 82Z', C.sky);
+      F(g, 'M26 98C28 92 40 92 42 98ZM62 98C64 91 78 91 80 98Z', C.pinkD);
+      dot(g, 54, 42, 17, C.sky); dot(g, 54, 42, 10, C.pink); dot(g, 34, 45, 16, C.sky); dot(g, 34, 45, 9.5, C.pink);
+      dot(g, 5, 83, 5, C.pinkD); dot(g, 22, 72, 4.6, C.ink); L(g, 'M14 86L0 94M18 89L8 100', C.cream, 2.4);
+      flower(g, 66, 76, 14, C.cream, C.mustard, 5, 0);
+    },
+    hen(g) {
+      L(g, 'M46 78V97M60 78V97M46 97L38 98M60 97L52 98', C.cream, 5);
+      F(g, 'M97 16C92 40 74 42 58 34C54 6 22 2 18 30C14 66 32 86 58 86C84 84 100 56 97 16Z', C.mustard);
+      K(g, 80, 42, 20, .5, C.apple); K(g, 82, 48, 42, .42, C.spruce); K(g, 76, 40, -2, .42, C.cream);
+      F(g, 'M48 14C52 -2 40 -4 37 6C34 -8 22 -5 24 6C14 1 9 12 17 20Z', C.apple);
+      F(g, 'M18 26L0 33L18 40Z', C.cream); F(g, 'M19 41C12 46 13 56 20 56C26 54 25 46 24 41Z', C.apple); dot(g, 31, 26, 4.8, C.ink);
+      flower(g, 34, 62, 11, C.cream, C.apple, 5, 0); K(g, 52, 56, 74, .6, C.apple); K(g, 50, 63, 94, .54, C.cream); K(g, 54, 50, 56, .46, C.cream);
+    },
+    cat(g) {
+      L(g, 'M74 92C98 94 100 70 92 56C84 40 92 26 98 22', C.orange, 10); dot(g, 98, 21, 6, C.cream);
+      F(g, 'M26 98C22 72 26 52 40 44L58 44C78 54 88 78 82 98Z', C.orange);
+      F(g, 'M28 98C26 80 30 62 38 56C48 64 50 82 46 98Z', C.cream);
+      flower(g, 38, 77, 11, C.blue, C.mustard, 5, 0);
+      F(g, 'M14 36C10 20 10 8 13 0C22 4 28 9 32 14L48 14C52 8 58 3 66 0C70 10 69 24 66 36C62 54 20 56 14 36Z', C.orange);
+      F(g, 'M17 7C21 9 24 12 26 16L18 20ZM62 7C58 9 55 12 53 16L62 20Z', C.pinkD);
+      dot(g, 30, 32, 4.4, C.ink); dot(g, 50, 32, 4.4, C.ink); F(g, 'M36 39H45L40.5 44Z', C.apple); L(g, 'M24 42L6 38M24 46L8 48M57 42L74 38M57 46L73 49', C.cream, 2.2);
+      K(g, 40, 27, 0, .26, C.apple); K(g, 34, 25, -20, .2, C.apple); K(g, 46, 25, 20, .2, C.apple);
+      K(g, 80, 66, -80, .42, C.apple); K(g, 84, 78, -84, .46, C.apple); K(g, 84, 90, -90, .42, C.apple);
+    },
+    goose(g) {
+      L(g, 'M52 84V97M66 84V97M52 97L43 98M66 97L57 98', C.mustard, 5.5);
+      F(g, 'M96 46C88 28 78 44 64 48C48 50 50 34 48 24C46 4 20 2 16 20C14 44 18 88 58 88C78 86 94 70 96 46Z', C.cream);
+      F(g, 'M18 13L-2 21L18 27Z', C.mustard); dot(g, 28, 16, 4.6, C.ink);
+      F(g, 'M16 32C24 37 38 37 47 31L48 40C40 46 26 46 16.5 41Z', C.blue); K(g, 30, 38, 172, .34, C.blue); K(g, 32, 38, 200, .28, C.blue);
+      K(g, 48, 70, 72, .74, C.blue); K(g, 50, 77, 88, .6, C.blue); K(g, 48, 63, 56, .56, C.blue); flower(g, 33, 66, 11, C.apple, C.mustard, 5, 0);
+    },
+    dog(g) {
+      K(g, 84, 54, 34, .66, C.tan); K(g, 86, 34, 40, .22, C.cream);
+      F(g, 'M32 50C46 44 72 44 86 50C94 60 92 80 91 98H78L75 76H50L47 98H34C32 82 28 66 32 50Z', C.tan);
+      F(g, 'M34 98V88H48L47 98ZM78 98L77 88H91V98Z', C.cream);
+      F(g, 'M20 14C34 4 54 10 56 28C58 46 48 58 36 56C28 54 26 48 20 46L4 46C-3 44 -3 34 3 31C12 29 14 20 20 14Z', C.tan);
+      F(g, 'M20 46L4 46C-3 44 -3 34 3 31C14 29 22 34 24 46Z', C.cream); oval(g, 2, 33, 5, 4.5, C.ink); dot(g, 24, 24, 4.6, C.ink);
+      F(g, 'M42 12C56 10 66 26 62 44C60 54 48 54 46 44C44 32 36 22 42 12Z', '#8a5230');
+      F(g, 'M30 54C38 60 48 60 56 54L58 62C48 69 38 68 30 63Z', C.apple); dot(g, 42, 67, 4.5, C.mustard);
+      flower(g, 70, 62, 12, C.cream, C.mustard, 5, 0);
+    },
+    sheep(g) {
+      F(g, 'M36 72H46V98H36ZM48 74H56V96H48ZM74 72H84V98H74ZM64 74H72V96H64Z', '#7a5238');
+      [[34, 46, 16], [48, 34, 17], [66, 32, 17], [82, 42, 16], [88, 58, 14], [80, 70, 15], [62, 74, 16], [44, 70, 15], [34, 60, 14]].forEach(([x, y, r]) => dot(g, x, y, r, C.cream));
+      oval(g, 60, 54, 30, 22, C.cream);
+      [[42, 44, 70], [56, 40, 80], [70, 42, 92], [48, 58, 76], [62, 57, 86], [76, 58, 100], [58, 72, 84]].forEach(([x, y, a]) => K(g, x, y, a, .27, C.edge));
+      flower(g, 66, 56, 15, C.pink, C.mustard, 5, 0);
+      F(g, 'M10 34C22 26 36 34 34 50C32 66 18 72 9 64C2 56 2 42 10 34Z', '#7a5238');
+      K(g, 30, 40, 74, .4, '#7a5238'); dot(g, 14, 47, 4.4, C.cream); dot(g, 13, 47, 2.4, C.ink); L(g, 'M8 60C11 63 14 63 16 61', C.cream, 2.2);
+      dot(g, 14, 32, 8, C.cream); dot(g, 24, 28, 9, C.cream); dot(g, 34, 33, 8, C.cream);
+    },
+    pig(g) {
+      F(g, 'M27 70L29 98H40L42 76ZM66 74L67 98H78L82 68ZM44 78L45 97H55L57 78Z', C.pinkD); F(g, 'M28 92H41V98H28ZM66 92H79V98H66ZM44.5 92H56V97H44.500Z', C.ink);
+      L(g, 'M91 46C100 38 106 48 99 54C94 57 90 52 94 48', C.pink, 4.5);
+      oval(g, 57, 55, 38, 28, C.pink); oval(g, 27, 49, 21, 20, C.pink); F(g, 'M24 34C18 23 21 16 25 14C33 17 39 25 38 35Z', C.pinkD);
+      box(g, 1, 45, 15, 19, 7); g.fillStyle = C.pinkD; g.fill(); dot(g, 6, 52, 2.2, C.ink); dot(g, 6, 58, 2.2, C.ink); dot(g, 22, 44, 4.4, C.ink);
+      flower(g, 66, 54, 18, C.barn, C.mustard, 6, 0);
+    },
+    cow(g) {
+      L(g, 'M92 42C102 50 98 66 97 74', C.sky, 4.5); K(g, 97, 70, 178, .3, C.cream);
+      F(g, 'M28 40C44 32 78 32 92 40C96 54 94 66 92 74L91 98H79L77 78H50L48 98H36L34 76C28 66 26 52 28 40Z', C.sky);
+      F(g, 'M36 90H48V98H36ZM79 90H91V98H79Z', C.ink); F(g, 'M60 77C60 88 74 88 75 77Z', C.pink);
+      F(g, 'M18 26C8 22 6 10 12 4C16 12 22 14 28 18ZM42 26C52 22 54 10 48 4C44 12 38 14 32 18Z', C.cream);
+      F(g, 'M14 24C22 14 40 14 46 24C48 36 42 46 40 58C38 70 22 70 20 58C18 46 12 36 14 24Z', C.sky);
+      F(g, 'M18 56C22 50 38 50 42 56C44 70 38 74 30 74C22 74 16 70 18 56Z', C.pink); dot(g, 26, 62, 2.4, C.ink); dot(g, 35, 62, 2.4, C.ink);
+      K(g, 16, 30, -86, .34, C.sky); K(g, 45, 30, 86, .34, C.sky); dot(g, 23, 36, 4.2, C.ink); dot(g, 38, 36, 4.2, C.ink); K(g, 30.5, 48, 0, .42, C.cream);
+      flower(g, 70, 54, 17, C.cream, C.apple, 6, 30);
+    },
+    horse(g) {
+      K(g, 88, 44, 152, .78, C.goat); K(g, 90, 46, 168, .86, C.goat); K(g, 86, 46, 138, .6, C.goat);
+      F(g, 'M34 46C50 42 76 38 88 44C94 54 92 64 90 70L92 98H81L77 72C68 76 56 76 48 73L46 98H35L34 70C28 60 28 52 34 46Z', C.mustard);
+      F(g, 'M35 91H46.500L46 98H35ZM81 91H92V98H81Z', C.ink);
+      F(g, 'M30 62C28 46 28 34 24 30C18 34 12 38 6 40C-1 40 -3 32 1 27C8 18 14 8 26 4L30 -4L36 4C52 12 60 32 62 50Z', C.mustard);
+      F(g, 'M6 40C-1 40 -3 32 1 27C6 27 10 32 10 38Z', C.cream); dot(g, 3, 32, 1.8, C.ink); dot(g, 21, 16, 4.2, C.ink);
+      [[34, 2, 128, .44], [42, 8, 126, .5], [49, 17, 128, .52], [55, 27, 132, .54], [60, 38, 138, .5]].forEach(([x, y, a, k]) => K(g, x + 10, y + 12, a - 180, k, C.goat)); K(g, 22, 10, 18, .28, C.goat);
+      F(g, 'M54 40C64 38 76 38 82 41L80 58C72 62 60 62 54 58Z', C.apple); flower(g, 68, 50, 9, C.cream, C.mustard, 5, 0);
+    }
+  };
+  // the goat, drawn live: body at the right of the branch, head wherever the next apple is
+  function goat(g, bx, by, hx, hy, chew, smug, fill) {
+    const G = C.goat, D = '#3f271d', tuck = Math.max(0, bx - hx - 40);
+    g.save(); g.translate(bx, by);
+    K(g, 24, -26, 42 + Math.sin(fill * 9) * 8, .3, D);
+    F(g, 'M-20 -14H-12L-13 0H-19ZM-8 -14H-1L-2 0H-7ZM8 -14H15L14 0H9ZM17 -16H24L23 0H18Z', D);
+    F(g, 'M-24 -30C-14 -38 16 -36 24 -30C30 -22 28 -12 22 -9C8 -5 -10 -5 -20 -9C-27 -14 -28 -24 -24 -30Z', G);
+    K(g, 4, -12, 20, .3, C.mustard); K(g, 4, -12, 62, .28, C.mustard); K(g, 4, -12, -24, .28, C.mustard); K(g, 4, -12, -66, .26, C.mustard); dot(g, 4, -12, 2.6, C.cream);
+    g.restore();
+    // the neck: as long as it needs to be
+    const sx = bx - 17, sy = by - 23, mx = lerp(sx, hx + 10, .55), my = lerp(Math.max(sy, hy) + 4, sy - 4, clamp(tuck / 60, 0, 1));
+    g.strokeStyle = G; g.lineCap = 'round'; g.lineWidth = 15; g.beginPath(); g.moveTo(sx, sy); g.quadraticCurveTo(mx, my, hx + 11, hy + 3); g.stroke();
+    g.save(); g.translate(hx, hy); g.rotate(clamp(tuck / 900, 0, .16));
+    F(g, 'M8 -8C10 -20 20 -27 32 -24C24 -21 18 -15 16 -6ZM13 -7C17 -17 26 -21 37 -16C29 -15 23 -11 20 -4Z', '#9a7442');   // horns
+    K(g, 16, -1, 122, .32, D);                                                      // ear
+    const jx = chew ? Math.sin(chew * 26) * 2.4 : 0;
+    F(g, 'M20 -6C14 -12 4 -11 -2 -5L-13 1C-17 4 -16 8 -12 9L4 10C14 11 22 6 20 -6Z', G);
+    g.save(); g.translate(jx, chew ? 1.5 : 0); F(g, 'M-12 8L4 9C6 13 0 15 -5 14C-10 13 -13 11 -12 8Z', D); K(g, -4, 11, 178, .36, D); K(g, 0, 11, 168, .26, D); g.restore();
+    oval(g, 5, -3, 4, smug ? 2.4 : 3.6, C.cream); g.fillStyle = C.ink; g.fillRect(2.4, -4, 5.2, 2); if (smug) L(g, 'M0 -6L10 -5', D, 2);
+    dot(g, -13, 4, 1.2, C.ink);
+    g.restore();
+  }
+  function applePic(g, x, y, r, col) {
+    dot(g, x - r * .32, y, r * .78, col || C.apple); dot(g, x + r * .32, y, r * .78, col || C.apple); oval(g, x, y + r * .2, r * .8, r * .78, col || C.apple);
+    K(g, x, y - r * .6, 42, r * .017, C.leaf); K(g, x - r * .66, y + r * .34, 14, r * .013, C.pink);
+  }
+
+  // ==================================================================================
+  // THE SCREEN. Units (u): a 390 u wide column, centred. gy is the ground line.
+  // ==================================================================================
+  const kit = GameKit.init({ slug: 'evenhoof' });
+  const cv = document.getElementById('c');
+  const calm = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const CW = 50, CH = 78, HALF = 178, SEAT = [34, 74, 114, 154], DEG = Math.PI / 180, TILT = 1.9;
+  let ctx = null, W = 0, H = 0, dpr = 1, sc = 1, ox = 0, Hw = 0, X0 = 0, X1 = 390, T = 0, B = 0, gy = 0, py = 0, plankTop = 0, treeY = 0, tabY = 0, ROW = 52;
+  const G = { mode: 'title', t: 0, st: null, overT: 0, newBest: false, theme: 0, score: 0, ang: 0, om: 0, tgt: 0, dip: 0, dipV: 0, chew: 0, smug: 0, applePop: 0, appleBad: 0, doors: 1, doorTo: 0, titleOpen: -1, dealT: 9, demo: false, helped: false, runT: 0, best: 0, x2: 0, ask: 0, gain: 0 };
+  let cardV = [], riders = [], fx = [], pops = [], bloom = [], later = [], apples = new Array(20).fill(0), hint = null, sprites = {}, bg = null, doorCv = null, titleCv = null;
+  let sel = -1, queue = [], press = null, plays = kit.get('plays', 0) | 0, plankNudge = 0, muted = kit.get('mute', false), seen = kit.get('seen', {}) || {};
+
+  // ---------- sound ----------
+  const snd = (f, d, t, v) => { if (!muted) GameKit.sound(f, d, t, v); };
+  const D_SCALE = [293.7, 329.6, 370, 440, 493.9, 587.3, 659.3, 740];
+  const after = (t, f) => later.push({ t, f });
+
+  // ---------- geometry ----------
+  const cardXY = (c) => { const R = Rules.LAYOUTS[G.st.layout].rows.length, h = CH + (R - 1) * ROW, z = plankTop - tabY; return { x: 39 + 26 * c.x, y: tabY + (z - h) / 2 + CH / 2 + c.row * ROW }; };
+  const plankPt = (lx, ly, a) => { const c = Math.cos(a), s = Math.sin(a); return { x: 195 + lx * c - ly * s, y: py + G.dip + lx * s + ly * c }; };
+  const seatX = (end, seat) => end * SEAT[seat];
+  const toAng = (d) => -d * TILT * DEG;                       // d is left minus right: the left end goes down
+
+  function layout(s) {
+    W = s.w; H = s.h; dpr = s.dpr;
+    const pt = document.getElementById('pt').offsetHeight, pb = document.getElementById('pb').offsetHeight;
+    sc = Math.min(W / 390, (H - Math.max(6, pt) - pb) / 724); Hw = H / sc; ox = (W - 390 * sc) / 2; T = Math.max(6, pt / sc); B = pb / sc; X0 = -ox / sc; X1 = 390 - X0;
+    gy = Hw - B - 66; py = gy - 60; plankTop = Hw - B - 310; treeY = T + 48; tabY = T + 166; ROW = clamp((plankTop - tabY - 18 - CH) / 3, 50, 64);
+    sprites = {}; bg = doorCv = titleCv = null;
+    if (G.st) cardV.forEach((v, i) => Object.assign(v, cardXY(G.st.cards[i])));
+  }
+  const S = () => sc * dpr;
+  function canvas(w, h, draw) {
+    const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w * S())); c.height = Math.max(1, Math.ceil(h * S()));
+    const g = c.getContext('2d'); g.scale(S(), S()); draw(g); return c;
+  }
+  function sprite(key, w, h, draw) { return sprites[key] || (sprites[key] = { c: canvas(w, h, (g) => { g.translate(w / 2, h / 2); draw(g); }), w, h }); }
+  const put = (g, s, x, y) => g.drawImage(s.c, x - s.w / 2, y - s.h / 2, s.w, s.h);
+
+  // ---------- pictures kept as sprites ----------
+  const animal = (w) => sprite('an' + w, 72, 64, (g) => { const k = .43 * SIZE[w]; g.translate(-50 * k, 28 - 98 * k); g.scale(k, k); DRAW[NAMES[w]](g); });   // feet at +28
+  function board(g, fill, edge) { box(g, -CW / 2, -CH / 2 + 2, CW, CH, 7); g.fillStyle = 'rgba(43,29,26,.38)'; g.fill(); box(g, -CW / 2, -CH / 2, CW, CH, 7); g.fillStyle = edge; g.fill(); box(g, -CW / 2 + 2, -CH / 2 + 2, CW - 4, CH - 4, 5.5); g.fillStyle = fill; g.fill(); }
+  const face = (w) => sprite('card' + w, 56, 86, (g) => {
+    board(g, C.cream, C.edge);
+    const p = PATCH[w]; dot(g, 0, 7, 21.5, p);
+    for (const s of [-1, 1]) { K(g, s * 3, 34, s * 74, .3, p); K(g, s * 11, 34, s * 60, .2, p); } dot(g, 0, 33.5, 2.4, C.mustard);
+    g.save(); const k = .415 * SIZE[w] * (w > 8 ? .84 : w > 6 ? .95 : 1); g.translate(-50 * k, [0, 17, 21, 23, 23, 23, 22, 21, 23, 23][w] - 98 * k); g.scale(k, k); DRAW[NAMES[w]](g); g.restore();
+    // the weight, on its own cream corner so nothing painted touches it
+    g.fillStyle = C.cream; g.beginPath(); g.moveTo(-23, -37 + 5); g.arcTo(-23, -37, -18, -37, 5); g.lineTo(2, -37); g.quadraticCurveTo(3, -11, -23, -8); g.closePath(); g.fill();
+    ink(g, w, -13, -23, 25, C.ink);
+    K(g, 9, -26, 58, .22, p); K(g, 9, -26, 96, .18, p); K(g, 9, -26, 20, .18, p); dot(g, 9, -26, 1.8, C.mustard);
+  });
+  const asleep = () => sprite('sleep', 56, 86, (g) => {
+    board(g, C.blue, C.edge); for (const s of [-1, 1]) { K(g, s * 4, 30, s * 60, .36, '#4d7ca6'); K(g, s * 4, -28, s * 120, .36, '#4d7ca6'); }
+    L(g, 'M-14 -14C-8 -6 8 -6 14 -14', C.cream, 3.4); L(g, 'M-12 -10L-15 -5M-5 -7.500L-6 -2M5 -7.500L6 -2M12 -10L15 -5', C.cream, 2.4);
+    flower(g, 0, 15, 12, C.pink, C.mustard, 6, 0);
+  });
+  const bow = (g, x, y, k) => { K(g, x, y, 66, k, C.mustard, 1.2); K(g, x, y, -66, k, C.mustard, 1.2); K(g, x, y, 160, k * .9, '#c98a22'); K(g, x, y, -160, k * .9, '#c98a22'); dot(g, x, y, k * 11, '#c98a22'); };
+  function cardPic(g, c, x, y, o) {
+    g.save(); g.translate(x, y); if (o.rot) g.rotate(o.rot); if (o.scale) g.scale(o.scale, o.scale);
+    let up = c.up; if (o.flip != null && o.flip < 1) { up = up && o.flip > .5; g.scale(Math.max(.04, Math.abs(1 - 2 * o.flip)), 1); }
+    put(g, up ? face(c.w) : asleep(), 0, 0);
+    if (o.wash > .01) { box(g, -CW / 2, -CH / 2, CW, CH + 1, 7); g.fillStyle = 'rgba(58,30,22,' + (.36 * o.wash) + ')'; g.fill(); }
+    if (c.ribbon) { g.strokeStyle = o.wash > .5 ? '#c98a22' : C.mustard; g.lineWidth = 3.5; box(g, -CW / 2 + 1.5, -CH / 2 + 1.5, CW - 3, CH - 3, 6); g.stroke(); bow(g, 14, -29, .34); }
+    if (o.glow) { g.strokeStyle = C.mustard; g.lineWidth = 3.5; box(g, -CW / 2 - 1.5, -CH / 2 - 1.5, CW + 3, CH + 3, 8.5); g.stroke(); }
+    g.restore();
+  }
+
+  // ---------- the painted room ----------
+  function paintRoom() {
+    const th = THEMES[G.theme];
+    return canvas(X1 - X0, Hw, (g) => {
+      g.translate(-X0, 0); g.fillStyle = th.ground; g.fillRect(X0, 0, X1 - X0, Hw);
+      // sprays in the corners of the lower door
+      for (const s of [-1, 1]) { sprig(g, 195 + s * 176, gy + 4, s * 12, 1.5, th.spray, null); }
+      dot(g, 195, py - 18, 146, th.disc);
+      for (let a = -90; a <= 90; a += 12) K(g, 195 + Math.sin(a * DEG) * 156, py - 18 - Math.cos(a * DEG) * 156, a, .2, C.mustard);
+      // meadow
+      g.fillStyle = th.meadow; g.beginPath(); g.moveTo(X0, Hw); g.lineTo(X0, gy + 4); g.quadraticCurveTo(195, gy - 5, X1, gy + 4); g.lineTo(X1, Hw); g.fill();
+      for (let x = Math.ceil(X0 / 26) * 26; x < X1; x += 26) { const y = gy + 10 + ((x * 7) % 5); K(g, x + 6, y + 6, -26, .18, th.tuft); K(g, x + 8, y + 6, 4, .22, th.tuft); K(g, x + 10, y + 6, 32, .18, th.tuft); }
+      // the cupboard the cards live in
+      const y0 = tabY - 1, h = plankTop - tabY + 2;
+      box(g, 3, y0, 384, h, 12); g.fillStyle = th.frame; g.fill(); g.lineWidth = 2.5; g.strokeStyle = th.spray; box(g, 7, y0 + 4, 376, h - 8, 9); g.stroke();
+      // tree panel, arched
+      const t = treeY; g.fillStyle = th.frame; g.beginPath(); g.moveTo(9, t + 114); g.lineTo(9, t + 28); g.quadraticCurveTo(195, t - 22, 381, t + 28); g.lineTo(381, t + 114); g.closePath(); g.fill();
+      g.fillStyle = C.cream; g.beginPath(); g.moveTo(12, t + 111); g.lineTo(12, t + 30); g.quadraticCurveTo(195, t - 19, 378, t + 30); g.lineTo(378, t + 111); g.closePath(); g.fill();
+      g.save(); g.clip(); g.fillStyle = C.leaf; g.fillRect(12, t + 104, 366, 8); g.fillStyle = C.spruce; g.fillRect(12, t + 108, 366, 5);
+      g.lineCap = 'round';
+      g.strokeStyle = '#7a5238'; g.lineWidth = 7; g.beginPath(); g.moveTo(76, t + 45); g.bezierCurveTo(130, t + 34, 200, t + 50, 296, t + 38); g.stroke();
+      g.lineWidth = 4; g.beginPath(); g.moveTo(74, t + 45); g.quadraticCurveTo(66, t + 70, 68, t + 106); g.stroke(); g.lineWidth = 9; g.beginPath(); g.moveTo(77, t + 45); g.quadraticCurveTo(67, t + 62, 67, t + 108); g.stroke();
+      for (let i = 0; i < 11; i++) { const x = 79 + i * 22, y = t + 43 + Math.sin(i * .9) * 3; K(g, x, y, -34 + (i % 3) * 16, .3, C.leaf); K(g, x + 4, y + 2, 150 + (i % 3) * 14, .27, C.spruce); K(g, x - 3, y, 24, .24, C.spruce); }
+      g.restore();
+    });
+  }
+  const appleAt = (i) => ({ x: 90 + 22 * (i >> 1), y: treeY + (i % 2 ? 62 : 26) + Math.sin((i >> 1) * .9) * 2.5 });
+  const NECK = { x: 344, y: 107 };
+
+  // ---------- cupboard doors ----------
+  function doorLeaf(g, w, h, side, col, rail, spray) {
+    g.fillStyle = col; g.fillRect(0, 0, w, h); g.strokeStyle = rail; g.lineWidth = 3; box(g, 9, 9, w - 18, h - 18, 8); g.stroke(); g.lineWidth = 1.5; box(g, 15, 15, w - 30, h - 30, 6); g.stroke();
+    if (!spray) return;
+    const cx = w / 2, by = h - 26, k = Math.min(1.5, (h - 60) / 132); g.save();
+    for (const s of [-1, 1]) { sprig(g, cx, by, s * 34, k * .72, C.leaf, s === side ? C.pink : C.mustard, C.cream); } sprig(g, cx, by, 0, k, C.leaf, C.cream, C.mustard); g.restore();
+    dot(g, side < 0 ? w - 12 : 12, h / 2, 8, C.mustard); dot(g, side < 0 ? w - 12 : 12, h / 2, 3, rail);
+  }
+  function drawDoors(g) {
+    if (G.doors <= .01) return;
+    const y = tabY - 1, h = plankTop - tabY + 2, th = THEMES[G.theme];
+    if (!doorCv) doorCv = canvas(384, h, (q) => { box(q, 0, 0, 384, h, 12); q.clip(); doorLeaf(q, 192, h, -1, th.disc, th.frame, true); q.translate(192, 0); doorLeaf(q, 192, h, 1, th.disc, th.frame, true); q.fillStyle = th.frame; q.fillRect(-1, 0, 2, h); });
+    const o = calm ? 1 : ease(G.doors); g.save(); if (calm) g.globalAlpha = G.doors;
+    swing(g, doorCv, 3, y, 384, h, o); g.restore();
+  }
+  // both halves of a picture, hinged at the outer edges; o = 1 is shut
+  function swing(g, c, x, y, w, h, o) {
+    const hw = w / 2, cw = c.width / 2; if (o <= .01) return;
+    g.drawImage(c, 0, 0, cw, c.height, x, y, hw * o, h); g.drawImage(c, cw, 0, cw, c.height, x + w - hw * o, y, hw * o, h);
+    if (o < .99) { g.fillStyle = 'rgba(43,29,26,' + (.45 * (1 - o)) + ')'; g.fillRect(x, y, hw * o, h); g.fillRect(x + w - hw * o, y, hw * o, h); }
+  }
+
+  // ---------- plank, pivot, riders ----------
+  function drawPivot(g, y, col) {
+    g.fillStyle = col; g.beginPath(); g.moveTo(195, y - 2); g.lineTo(235, y + 63); g.lineTo(155, y + 63); g.closePath(); g.fill();
+    const c = col === C.mustard ? C.barn : C.cream; K(g, 195, y + 47, 0, .4, c); K(g, 195, y + 47, 66, .34, c); K(g, 195, y + 47, -66, .34, c); dot(g, 195, y + 48, 4, col === C.mustard ? C.cream : C.mustard);
+  }
+  function drawPlank(g, nums) {
+    box(g, -HALF, -8, HALF * 2, 21, 7); g.fillStyle = '#b57f22'; g.fill(); box(g, -HALF, -9, HALF * 2, 20, 7); g.fillStyle = C.mustard; g.fill();
+    for (const e of [-1, 1]) for (let s = 0; s < 4; s++) { const x = seatX(e, s), n = nums(e, s); if (n) ink(g, n, x, 1, 15, C.ink); else { dot(g, x, 1, 2.6, C.barn); K(g, x - 4, 1, -90, .13, C.barn); K(g, x + 4, 1, 90, .13, C.barn); } }
+    dot(g, 0, 1, 9.5, C.cream); dot(g, 0, 1, 4, C.blue);
+  }
+  function drawRider(g, w, rib, flip, k, alpha) {
+    if (alpha != null) g.globalAlpha *= alpha;
+    if (k !== 1) g.scale(k, k); if (flip) g.scale(-1, 1);
+    put(g, animal(w), 0, -28); if (rib) bow(g, 4, -36 * SIZE[w] - 4, .22);
+  }
+  function tag(g, x, y, w, h, fill, tail) {
+    box(g, x - w / 2, y - h / 2 + 2, w, h, 9); g.fillStyle = 'rgba(43,29,26,.35)'; g.fill();
+    g.fillStyle = fill; if (tail) { g.beginPath(); g.moveTo(x - 7, y + h / 2 - 1); g.lineTo(x, y + h / 2 + 8); g.lineTo(x + 7, y + h / 2 - 1); g.fill(); }
+    box(g, x - w / 2, y - h / 2, w, h, 9); g.fill();
+  }
+
+  // ==================================================================================
+  // WHAT HAPPENED: turning rule events into motion, sound and flowers
+  // ==================================================================================
+  const teach = (id, text, ttl) => { if (G.demo || seen[id] || queue.some((q) => q.id === id)) return; const h = { id, text, ttl: ttl || 4.5, t: 0 }; if (id <= 2) hint = h; else queue.push(h); };
+  const learned = (id) => { if (!seen[id] && !G.demo) { seen[id] = 1; kit.set('seen', seen); } };
+  const tell = (text, ttl) => { hint = { id: 'x', text, ttl, t: 0 }; };
+  function pop(txt, x, y, h, col, d) { pops.push({ txt, x, y, h, col, t: -(d || 0) }); }
+  // big words over the plank. Choosing a card clears them, because the preview tags use the same space.
+  const call = (txt, x, y, h, col, d) => pops.push({ txt, x, y, h, col, t: -(d || 0), call: true });
+  function puff(x, y, n, cols, v, d) { for (let i = 0; i < n; i++) { const a = Math.random() * 6.28, s = v * (.4 + Math.random() * .8); fx.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - v * .5, r: a * 57, vr: (Math.random() - .5) * 500, k: .12 + Math.random() * .12, c: cols[i % cols.length], t: -(d || 0), life: .6 + Math.random() * .4, g: 420 }); } }
+  function dropApples(n, d) {
+    for (let i = 0; i < n; i++) { const a = appleAt(G.st.apples + i); after(d + i * .05, () => fx.push({ apple: true, x: a.x, y: a.y, vx: (Math.random() - .5) * 60, vy: -40, r: 0, vr: 0, t: 0, life: .9, g: 700, k: 1 })); }
+    after(d, () => { G.appleBad = 1; G.smug = 1.6; pop('-' + n, 38, treeY + 95, 18, C.apple); });
+  }
+  function handle(evs, quick) {
+    for (const e of evs) {
+      const s = G.st;
+      if (e.k === 'play') {
+        const c = s.cards[e.i], v = cardV[e.i], from = { x: v.x, y: v.y };
+        riders.push({ i: e.i, w: c.w, rib: c.ribbon, end: e.end, seat: e.seat, st: 'in', t: 0, x: from.x, y: from.y, sq: 0 });
+        const d = e.d; after(.2, () => { G.tgt = toAng(d); G.om += (e.end > 0 ? 1 : -1) * (.6 + c.w * .1); snd(lerp(330, 180, (c.w - 1) / 8), .07, 'triangle', .1); kit.buzz('light'); });
+        Object.assign(v, cardXY(c)); v.hide = 1;
+        if (!G.demo && plays < LEARN) kit.set('plays', ++plays);
+        learned(1); if (hint && hint.id === 1) hint = null;
+        if (Rules.aboard(s) && s.d) { if (s.seats[e.end].length === 3) teach(4, 'Four seats an end. Plan the last one.', 4.5); }
+      } else if (e.k === 'level') {
+        let k = 0; const D = .24, all = riders.filter((r) => e.ids.includes(r.i) && r.st !== 'out').sort((a, b) => a.seat - b.seat);
+        all.forEach((r) => { r.leave = D + .22 + (k++) * .045; });
+        after(D, () => {
+          G.tgt = 0; kit.buzz('medium');
+          for (let q = 0; q < e.n; q++) after(q * .055, () => snd(D_SCALE[q] * 1.0, .22, 'triangle', .075));
+          for (let q = 0; q < 26; q++) { const x = (q - 12.5) / 12.5 * 170; bloom.push({ x, t: -Math.abs(x) / 170 * .22, a: (q % 2 ? 24 : -24) + (Math.random() - .5) * 16, c: [C.leaf, C.cream, C.leaf, C.pink][q % 4], k: .3 }); }
+          for (let q = 0; q < e.n; q++) bloom.push({ x: (q - (e.n - 1) / 2) * (300 / Math.max(4, e.n)), t: -.1 - q * .03, fl: [C.cream, C.pink, C.apple][q % 3], k: 13 + e.n });
+          G.gain = 1; const big = e.n === 8; call(big ? 'FULL PLANK' : 'LEVEL!', 195, gy - 180, big ? 40 : 26 + e.n * 2.5, C.cream);
+          call('+' + commas(e.pts), 195, gy - 174 + (big ? 20 : 13 + e.n * 1.25) + 10 + e.n * .75, 20 + e.n * 1.5, C.mustard, .06);
+          if (e.grow) { pop('+' + e.grow, 38, treeY + 95, 18, C.leaf, .25); after(.25, () => { G.applePop = 1; snd(660, .1, 'triangle', .04); }); }
+          puff(195, py - 20, 6 + e.n * 3, [C.cream, C.pink, C.mustard, C.leaf], 150 + e.n * 14);
+        });
+        learned(2); if (hint && hint.id === 2) hint = null;
+        if (!seen[3]) teach(3, e.n < 3 ? 'Level! Three or more animals grow apples.' : 'Level! More animals score far more.', 5);
+      } else if (e.k === 'bang') {
+        const c = s.cards[e.i], v = cardV[e.i], xy = { x: v.x, y: v.y }; const n = Math.min(3, s.seats[e.end].length);
+        riders.push({ i: e.i, w: c.w, rib: c.ribbon, end: e.end, seat: n, st: 'bang', t: 0, x: xy.x, y: xy.y, sq: 0 }); Object.assign(v, cardXY(c)); v.hide = .44; after(.44, () => { v.shake = .3; v.from = { x: v.x, y: v.y + 30 }; v.fly = .5; });
+        const back = toAng(s.d);
+        after(.2, () => { G.tgt = e.end * 9.9 * TILT * DEG; G.om = e.end * 2.4; if (!calm) { G.dipV = 160; } snd(90, .15, 'triangle', .2); kit.buzz('heavy'); call('TOO HEAVY', 195 + e.end * 96, gy - 150, 21, C.cream); puff(195 + e.end * 170, gy, 8, [THEMES[G.theme].tuft, C.cream], 130); });
+        after(.42, () => { if (!s.over) G.tgt = toAng(s.d); });
+        dropApples(e.lost, .22); teach(5, 'Too heavy. That shakes the tree.', 4);
+      } else if (e.k === 'full') { cardV[e.i].shake = .4; call('NO SEAT', 195 + e.end * 96, gy - 150, 21, C.cream); snd(150, .08, 'triangle', .08); }
+      else if (e.k === 'undo') {
+        const r = riders.find((q) => q.i === e.i && q.st !== 'out'), p = r ? { x: r.x, y: r.y } : { x: 195, y: py }; if (r) riders.splice(riders.indexOf(r), 1);
+        const c = s.cards[e.i], v = cardV[e.i], h = cardXY(c); Object.assign(v, h); v.hide = 0; v.from = p; v.fly = 0; G.tgt = toAng(e.d); snd(240, .08, 'triangle', .07); kit.buzz('light');
+      } else if (e.k === 'pay') {
+        riders.forEach((r, k) => { if (r.st !== 'out') r.leave = .1 + k * .04; }); G.tgt = 0; dropApples(e.amt, 0); call('+' + e.pts, 195, gy - 136, 20, C.cream, .15);
+        snd(330, .12, 'triangle', .08); after(.12, () => snd(262, .2, 'triangle', .08)); kit.buzz('medium'); if (hint && hint.id !== 4) hint = null;
+      } else if (e.k === 'stuck') { tell('Stuck! The tree pays ' + e.amt + ' to level it.', 1.2); snd(200, .1, 'triangle', .06); }
+      else if (e.k === 'bite') { teach(8, 'The goat eats an apple every few seconds.', 4.5); const a = appleAt(s.apples); G.chew = .8; puff(a.x, a.y, 4, [C.apple, C.cream], 60); snd(420, .03, 'square', .018); after(.09, () => snd(360, .03, 'square', .018)); if (s.apples <= 3) kit.buzz('light'); }
+      else if (e.k === 'wake') { cardV[e.i].flip = 0; if (s.yard >= 3) teach(6, 'Sleeping cards wake when nothing covers them.', 4); }
+      else if (e.k === 'yard') {
+        if (e.clean) { after(.42, () => { pop('CLEAN YARD', 195, (tabY + plankTop) / 2 - 22, 36, C.cream); pop('+' + e.pts, 195, (tabY + plankTop) / 2 + 22, 26, C.mustard, .08); [587, 740, 880].forEach((f, q) => after(q * .09, () => snd(f, .2, 'triangle', .06))); puff(195, (tabY + plankTop) / 2, 22, [C.cream, C.pink, C.mustard, C.apple], 260); if (e.grow) G.applePop = 1; }); }
+        after(Rules.CLEAR - .34, () => { G.doorTo = 1; });
+      } else if (e.k === 'deal') { dressYard(); if (s.yard === 2) teach(7, 'The ribbon card doubles the plank it is on.', 5); }
+      else if (e.k === 'over') gameOver();
+    }
+    if (evs.length) keepBest();
+    if (evs.length && sel >= 0 && !(G.st.cards[sel] && Rules.isFree(G.st, sel))) sel = -1;
+  }
+  // The best is kept the moment it is beaten, so leaving mid-run never loses it. Demo runs do not count.
+  const keepBest = () => { if (!G.helped && G.st.score > G.best) kit.saveBest(G.st.score); };
+  function dressYard() {
+    const s = G.st, th = Math.floor((s.yard - 1) / 3) % 3; if (th !== G.theme) { G.theme = th; bg = null; } doorCv = null;
+    sel = -1; press = null; cardV = s.cards.map((c, i) => ({ ...cardXY(c), wash: Rules.isFree(s, i) ? 0 : 1, hide: 0, flip: 1, fly: 1, from: null, shake: 0 }));
+    G.dealT = 0; G.doors = 1; G.doorTo = 1; riders = riders.filter((r) => r.st === 'out');
+  }
+  function start() {
+    G.st = Rules.newRun(); G.mode = 'play'; G.runT = 0; G.score = 0; G.ang = G.om = G.tgt = 0; G.newBest = false; G.overT = 0; G.best = kit.best(); G.helped = G.demo; G.ask = 0; queue = []; G.theme = 0; bg = null;
+    riders = []; fx = []; pops = []; bloom = []; later = []; hint = null; G.appleBad = G.applePop = G.chew = G.smug = 0; dressYard();
+    if (!seen[1]) teach(1, 'Send any uncovered card to either end.', 99); kit.buzz('light'); snd(294, .12, 'triangle', .06);
+  }
+  function gameOver() {
+    G.mode = 'over'; G.overT = 0; sel = -1; press = null; hint = null; queue = []; keepBest(); G.newBest = !G.helped && G.st.score > G.best; kit.buzz('heavy');
+    after(.35, () => { snd(120, .3, 'triangle', .14); after(.25, () => snd(82, .4, 'triangle', .14)); G.smug = 9; });
+    for (let i = 0; i < 26; i++) { const x = 80 + Math.random() * 220, y = treeY + 30 + Math.random() * 25; after(Math.random() * .7, () => fx.push({ x, y, vx: (Math.random() - .5) * 50, vy: 10, r: Math.random() * 360, vr: 160, k: .22, c: Math.random() < .5 ? C.leaf : C.spruce, t: 0, life: 1.5, g: 60 })); }
+  }
+  function act(a) { if (G.mode === 'play') { G.ask = 0; handle(Rules.step(G.st, 0, a)); } }
+  // Paying takes two taps on the tree: the first asks, the second (within ASK seconds) pays.
+  // A newcomer's first few cards come before the offer is made at all.
+  const ASK = 3.5, LEARN = 6, offer = () => G.mode === 'play' && !G.demo && plays >= LEARN && Rules.canPay(G.st) && !G.st.stuckT && G.st.dealT <= 0;
+  function tapTree() { if (!offer()) return; if (!G.ask) { G.ask = ASK; snd(330, .08, 'triangle', .06); kit.buzz('light'); } else if (G.ask < ASK - .3) act({ type: 'pay' }); }
+
+  // ==================================================================================
+  // CLOCK
+  // ==================================================================================
+  function advance(dt) {
+    G.t += dt;
+    if (G.titleOpen >= 0) { G.titleOpen += dt / .6; if (G.titleOpen >= 1) { G.titleOpen = -1; titleCv = null; } }
+    if (G.mode === 'title') return;
+    if (G.mode === 'paused') { G.doors = Math.min(1, G.doors + dt / .22); return; }
+    if (G.mode === 'play') { G.runT += dt; if (G.demo) autopilot(dt); handle(Rules.step(G.st, dt)); }
+    else G.overT += dt;
+    for (const l of later) l.t -= dt; const due = later.filter((l) => l.t <= 0); later = later.filter((l) => l.t > 0); due.forEach((l) => l.f());
+    const s = G.st;
+    G.dealT += dt; if (G.dealT > .12 && G.doorTo === 1 && !s.clearT) G.doorTo = 0;
+    G.doors = clamp(G.doors + (G.doorTo ? dt / .3 : -dt / .42), 0, 1);
+    // plank: a damped spring
+    if (calm) { G.ang = lerp(G.ang, G.tgt, 1 - Math.exp(-14 * dt)); G.om = 0; }
+    else { const n = Math.ceil(dt / .008), h = dt / n; for (let i = 0; i < n; i++) { G.om += ((G.tgt - G.ang) * 190 - G.om * 15) * h; G.ang += G.om * h; const m = 17.8 * DEG; if (Math.abs(G.ang) > m) { G.ang = clamp(G.ang, -m, m); G.om *= -.3; } G.dipV += (-G.dip * 1400 - G.dipV * 34) * h; G.dip += G.dipV * h; } }
+    G.score += (s.score - G.score) * (1 - Math.exp(-9 * dt)); if (Math.abs(s.score - G.score) < .6) G.score = s.score;
+    G.chew = Math.max(0, G.chew - dt); G.smug = Math.max(0, G.smug - dt); G.applePop = Math.max(0, G.applePop - dt * 2); G.appleBad = Math.max(0, G.appleBad - dt * 1.8); plankNudge = Math.max(0, plankNudge - dt);
+    for (let i = 0; i < 20; i++) { const to = i < s.apples ? 1 : 0; apples[i] = to ? Math.min(1, apples[i] + dt * 3) : 0; }
+    cardV.forEach((v, i) => { const f = Rules.isFree(s, i) ? 0 : 1; v.wash += (f - v.wash) * (1 - Math.exp(-14 * dt)); if (v.hide > 0) v.hide -= dt; if (v.flip < 1) v.flip = Math.min(1, v.flip + dt / .3); if (v.fly < 1) v.fly = Math.min(1, v.fly + dt / .24); v.shake = Math.max(0, v.shake - dt); });
+    for (const r of riders) moveRider(r, dt); riders = riders.filter((r) => !r.dead);
+    for (const p of fx) { p.t += dt; if (p.t < 0) continue; p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.r += p.vr * dt; } fx = fx.filter((p) => p.t < p.life);
+    if (sel >= 0) pops = pops.filter((p) => !p.call);
+    for (const p of pops) p.t += dt; pops = pops.filter((p) => p.t < 1.15);
+    for (const b of bloom) b.t += dt; bloom = bloom.filter((b) => b.t < .95);
+    G.ask = Math.max(0, G.ask - dt); G.gain = Math.max(0, G.gain - dt * 3);
+    if (hint) { hint.t += dt; if (hint.t > hint.ttl) hint = null; }
+    if (queue.length && (!hint || (hint.id !== 'x' && hint.id !== 1 && (hint.id === 2 || hint.t > 2.2)))) { hint = queue.shift(); learned(hint.id); }
+    if (!hint && !queue.length && !seen[2] && G.mode === 'play' && s.d && !s.stuckT) teach(2, 'Now make the other end weigh the same.', 99);
+    const rb = s.d !== 0 && Rules.ribboned(s) ? 1 : 0; G.x2 += (rb - G.x2) * (1 - Math.exp(-10 * dt));
+    if (press && press.drag) press.hold += dt;
+  }
+  function moveRider(r, dt) {
+    r.t += dt; r.sq = Math.max(0, r.sq - dt * 5);
+    const home = plankPt(seatX(r.end, r.seat), -9, G.ang);
+    if (r.st === 'in' || r.st === 'bang') {
+      if (!r.from) r.from = { x: r.x, y: r.y + 24 };
+      const p = clamp(r.t / .22, 0, 1), q = ease(p); r.p = p; r.x = lerp(r.from.x, home.x, q); r.y = lerp(r.from.y, home.y, q) - Math.sin(p * Math.PI) * 46;
+      if (p >= 1) { if (r.st === 'in') { r.st = 'sit'; r.sq = 1; } else { r.st = 'hop'; r.t = 0; r.hx = home.x; r.hy = home.y; } }
+    } else if (r.st === 'hop') {
+      // it pops off the end; the card reappears in its own place, so nothing flies across the words
+      const p = clamp((r.t - .1) / .24, 0, 1); r.p = 1; r.fade = 1 - p; r.x = home.x; r.y = home.y - Math.sin(p * Math.PI * .6) * 22; if (p >= 1) r.dead = true;
+    } else if (r.st === 'sit') { r.x = home.x; r.y = home.y; if (r.leave != null) { r.leave -= dt; if (r.leave <= 0) { r.st = 'out'; r.t = 0; r.x0 = r.x; r.y0 = r.y; } } }
+    else if (r.st === 'out') {
+      const p = r.t / .34, dir = r.end;                       // hop down, then trot off across the meadow
+      if (p < 1) { r.x = r.x0 + dir * 26 * p; r.y = lerp(r.y0, gy + 10, p * p) - Math.sin(p * Math.PI) * 24; }
+      else { r.x += dir * 330 * dt; r.y = gy + 10 - Math.abs(Math.sin((r.t - .34) * 17)) * 9; if (r.x < X0 - 40 || r.x > X1 + 40) r.dead = true; }
+    }
+    if (r.st !== 'sit' && r.leave != null && r.st !== 'out') r.leave -= dt;
+  }
+
+  // ---------- the demo: plays the recorded solution with a visible drag ----------
+  const auto = { t: 0, i: 0, yard: 0 };
+  function autopilot(dt) {
+    const s = G.st; if (s.clearT > 0 || s.dealT > .1) return;
+    if (auto.yard !== s.yard) { auto.yard = s.yard; auto.i = s.plays; auto.t = 0; }
+    auto.t += dt; const m = s.sol[auto.i]; if (!m) return;
+    const v = cardXY(s.cards[m.card]), to = { x: 195 + m.end * 104, y: gy - 118 }, p = ease((auto.t - .12) / .56);
+    sel = m.card; press = { card: m.card, drag: true, x: lerp(v.x, to.x, p), y: lerp(v.y, to.y, p) - Math.sin(p * Math.PI) * 20, hold: 0, auto: true, end: m.end };
+    if (auto.t >= .9) { cardV[m.card].x = press.x; cardV[m.card].y = press.y; auto.t = 0; auto.i++; press = null; sel = -1; act({ type: 'play', card: m.card, end: m.end }); if (!s.d) auto.t = -1.05; }
+  }
+  function demo(on) {
+    on = !!on; if (on === G.demo) return; G.demo = on; G.helped = G.helped || on; G.ask = 0; queue = []; press = null; sel = -1; auto.yard = 0; if (!on) return;
+    hint = null; if (G.mode === 'title' || G.mode === 'over') start(); if (G.mode === 'paused') G.mode = 'play'; hint = null;
+    if (G.runT < 3 && G.st.yard === 1) {
+      // earn yards 1 to 3 through the same rules at 1.6 s a card, then a little of yard 4
+      const s = G.st; let guard = 0; const lead = () => { let d = 0, n = 0; for (const m of s.sol) { d -= m.end * s.cards[m.card].w; n++; if (!d) return n; } };
+      while (!s.over && guard++ < 4000 && (s.yard < 4 || s.plays < Math.max(1, lead() - 3))) {
+        if (s.clearT > 0 || s.dealT > 0) { Rules.step(s, .05); continue; }
+        const m = s.sol[s.plays]; Rules.step(s, 1.6, { type: 'play', card: m.card, end: m.end });
+      }
+      riders = []; later = []; pops = []; dressYard(); G.dealT = 1; G.score = s.score; G.tgt = G.ang = toAng(s.d);
+      for (const e of [-1, 1]) s.seats[e].forEach((i, k) => riders.push({ i, w: s.cards[i].w, rib: s.cards[i].ribbon, end: e, seat: k, st: 'sit', t: 0, x: 0, y: 0, sq: 0 }));
+    }
+  }
+
+  // ==================================================================================
+  // DRAWING A FRAME
+  // ==================================================================================
+  const target = () => (press && press.drag ? dropEnd(press) : 0);
+  function dropEnd(p) { if (p.auto) return p.end; if (p.y > plankTop) return p.x < 195 ? -1 : 1; const dx = p.x - p.sx; return Math.abs(dx) >= 24 ? (dx < 0 ? -1 : 1) : 0; }
+
+  function drawGame(g) {
+    const s = G.st;
+    if (!bg) bg = paintRoom();
+    g.drawImage(bg, X0, 0, X1 - X0, Hw);
+    drawTree(g, s); drawHud(g, s); drawSeesaw(g, s); drawCards(g, s); drawDoors(g);
+    if (hint && G.mode === 'play') drawHint(g, s);
+    drawAir(g, s);
+    if (G.mode === 'paused') drawPause(g);
+    if (G.mode === 'over') drawOver(g, s);
+  }
+
+  function drawTree(g, s) {
+    const n = s.apples, low = n <= 3 && G.mode === 'play', beat = low ? 1 + .1 * Math.sin(G.t * 9) : 1;
+    g.save(); g.translate(40, treeY + 47); const k = beat * (1 + .3 * Math.sin(Math.min(1, G.applePop) * Math.PI)); g.scale(k, k); ink(g, n, 0, 0, 31, low || G.appleBad > 0 ? C.apple : C.ink); g.restore();
+    say(g, n === 1 ? 'apple' : 'apples', 40, treeY + 76, 14, C.ink, 0, 52);
+    for (let i = 0; i < 20; i++) {
+      const a = appleAt(i), v = apples[i], sway = calm ? 0 : Math.sin(G.t * 1.7 + i) * .9;
+      if (v > .02) { L2(g, a.x, a.y - 9, a.x, a.y - 3); applePic(g, a.x + sway * .6, a.y, 8.6 * backOut(v)); }
+      else { g.globalAlpha = .55; dot(g, a.x, a.y, 2.2, C.edge); g.globalAlpha = 1; }
+    }
+    const rest = { x: 317, y: treeY + 62 }, a = n > 0 ? appleAt(n - 1) : rest, f = clamp(s.goat, 0, 1), go = n > 0 && G.mode !== 'over' ? Math.pow(ease(clamp((f - .12) / .88, 0, 1)), 1.25) : 0;
+    let hx = lerp(rest.x, a.x + 23, go), hy = lerp(rest.y, a.y - 1, go);
+    if (G.chew > .35) { const q = (G.chew - .35) / .45, p = appleAt(Math.max(0, Math.min(19, n))); hx = lerp(hx, p.x + 23, ease(q)); hy = lerp(hy, p.y, ease(q)); }
+    goat(g, NECK.x, treeY + NECK.y, hx, hy, G.chew, G.smug > 0, G.t);
+    if (G.mode === 'over' && G.overT > .35 && G.overT < 1.5) { const q = (G.overT - .35); g.globalAlpha = clamp(1.5 - G.overT, 0, 1); ink(g, 'BURP', hx - 34 - q * 14, hy - 8 - q * 10, 16 + q * 5, C.goat); g.globalAlpha = 1; }
+    if (G.mode !== 'title' && (offer() || (G.demo && Rules.canPay(s) && s.dealT <= 0))) {
+      const c = Rules.cost(s);
+      if (G.ask > 0) { const k = calm ? 1 : 1 + .03 * Math.sin(G.t * 9); g.save(); g.translate(190, treeY + 88); g.scale(k, k); tag(g, 0, 0, 218, 26, C.mustard); say(g, 'Tap again to pay ' + c + (c === 1 ? ' apple' : ' apples'), 0, 1, 16, C.ink, 0, 204); g.restore(); }
+      else say(g, 'Tap the tree: pay ' + c + ' to level', 190, treeY + 94, 14, '#6b4a3a', 0, 206, 600);
+    }
+  }
+  const L2 = (g, x, y, x2, y2) => { g.strokeStyle = '#7a5238'; g.lineWidth = 1.8; g.lineCap = 'round'; g.beginPath(); g.moveTo(x, y); g.lineTo(x2, y2); g.stroke(); };
+
+  const back = () => !!document.getElementById('gk-back');
+  const pauseXY = () => { const y = T + 25; return back() ? { x: (12 + 40 + 10) / sc + 21 - ox / sc, y } : { x: 34, y }; };
+  function round(g, x, y, r, fill) { dot(g, x, y + 2, r, 'rgba(43,29,26,.35)'); dot(g, x, y, r, fill); }
+  function drawHud(g, s) {
+    const p = pauseXY(); round(g, p.x, p.y, 19, C.cream); g.fillStyle = C.ink; box(g, p.x - 7, p.y - 8, 5, 16, 2); g.fill(); box(g, p.x + 2, p.y - 8, 5, 16, 2); g.fill();
+    ink(g, commas(G.score), 195, T + 18, 26 + (calm ? 0 : 4 * Math.sin(G.gain * Math.PI)), C.cream); say(g, G.best || s.score ? 'Best ' + commas(Math.max(G.best, s.score)) : 'Score', 195, T + 41, 14, C.cream, 0, 120, 600);
+    ink(g, 'YARD ' + s.yard, 378, T + 25, 20, C.cream, 1);
+  }
+
+  function drawSeesaw(g, s) {
+    const th = THEMES[G.theme], active = sel >= 0 && G.mode === 'play' && !s.clearT, aim = target();
+    // where a held card would land
+    if (active) for (const e of [-1, 1]) { const on = aim === e; g.globalAlpha = on ? .34 : .13; g.fillStyle = C.cream; box(g, e < 0 ? 5 : 199, plankTop + 34, 186, gy - plankTop - 32, 16); g.fill(); g.globalAlpha = 1; }
+    if (plankNudge > 0) { g.globalAlpha = plankNudge * .3; g.fillStyle = C.cream; box(g, 3, tabY - 1, 384, plankTop - tabY + 2, 12); g.fill(); g.globalAlpha = 1; }
+    g.save(); g.translate(0, G.dip); drawPivot(g, py, th.pivot); g.restore();
+    if (G.x2 > .02) { g.save(); g.translate(195, gy + 27); g.scale(G.x2, G.x2); tag(g, 0, 0, 40, 26, C.mustard); ink(g, '×2', 0, 0, 16, C.ink); g.restore(); }
+    const at = {}; riders.forEach((r) => { if (r.st === 'sit') at[r.end + ',' + r.seat] = r.w; });
+    g.save(); g.translate(195, py + G.dip); g.rotate(G.ang); drawPlank(g, (e, q) => at[e + ',' + q]);
+    for (const b of bloom) if (b.t > 0) { const q = b.t / .95, fade = q > .7 ? 1 - (q - .7) / .3 : 1, k = calm ? 1 : backOut(b.t / .25) * fade; if (calm) g.globalAlpha = clamp(b.t / .25, 0, 1) * fade; if (b.fl) flower(g, b.x, -14 - q * 6, b.k * k, b.fl, C.mustard, 6, q * 60); else K(g, b.x, -7, b.a, b.k * k, b.c); g.globalAlpha = 1; }
+    if (active) for (const e of [-1, 1]) { const n = s.seats[e].length, pv = Rules.preview(s, sel, e); if (n < 4 && pv !== 'heavy') { g.save(); g.translate(seatX(e, n), -9); g.globalAlpha = aim === e ? .8 : .42; drawRider(g, s.cards[sel].w, s.cards[sel].ribbon, e < 0, 1); g.restore(); } }
+    g.restore();
+    for (const r of riders) if (r.st === 'sit') { g.save(); g.translate(r.x, r.y); g.rotate(G.ang * .75 - (calm ? 0 : clamp(G.om * .09, -.22, .22))); const q = r.sq * .24; g.scale(1 + q, 1 - q); drawRider(g, r.w, r.rib, r.end < 0, 1); g.restore(); }
+    // totals on the ground
+    for (const e of [-1, 1]) { const w = Rules.total(s, e); if (w) ink(g, w, 195 + e * 98, gy + 30, 24, C.cream); }
+    // the light side says what it needs
+    if (s.d && G.mode !== 'over' && !(active && press && press.y > plankTop - 30 && aim === (s.d > 0 ? 1 : -1))) {   // a held card carries its own tag
+      const e = s.d > 0 ? 1 : -1, n = Math.abs(s.d), pt = plankPt(e * 100, -9, G.ang), arriving = riders.some((r) => r.st === 'in');
+      if (!arriving) { const puls = hint && hint.id === 2 && !calm ? 1 + .06 * Math.sin(G.t * 7) : 1; g.save(); g.translate(195 + e * 98, Math.max(plankTop + 80, pt.y - (s.seats[e].length ? 68 : 34))); g.scale(puls, puls); tag(g, 0, 0, 92, 31, C.cream, true); say(g, 'needs', -13, 1, 20, C.ink, 0, 58); ink(g, n, 32, 0, 21, C.apple); g.restore(); }
+    }
+    // take back
+    const on = !!s.last && G.mode === 'play', y = gy + 35; g.globalAlpha = on ? 1 : .38; round(g, 34, y, 22, C.cream); g.save(); g.translate(34, y); L(g, 'M-8 -3H4C12 -3 12 9 4 9H-3', C.ink, 3.6); F(g, 'M-14 -3L-5 -10V4Z', C.ink); g.restore(); g.globalAlpha = 1;
+  }
+
+  // what each end would say to the chosen card
+  function drawForecast(g, s) {
+    const aim = target(), th = THEMES[G.theme]; for (const e of [-1, 1]) {
+      const pv = Rules.preview(s, sel, e), on = aim === e, held = on && press; let x = 195 + e * 98, y = plankTop + 50;
+      if (held) { const lift = press.auto ? 0 : 26 * clamp(press.hold / .1, 0, 1), k = clamp((press.y - plankTop + 90) / 90, 0, 1); x = lerp(x, clamp(press.x, 70, 320), k); y = lerp(y, press.y - lift - 60, k); }
+      g.save(); g.translate(x, y); if (on) g.scale(1.08, 1.08);
+      if (pv === 'level') { const n = Rules.aboard(s) + 1, pts = Rules.points(n) * (Rules.ribboned(s) || s.cards[sel].ribbon ? 2 : 1); if (n < 2) { tag(g, 0, 0, 60, 28, C.cream); } else { tag(g, 0, 0, 128, 33, C.mustard); box(g, -62, -14.5, 124, 29, 7.5); g.fillStyle = C.spruce; g.fill(); ink(g, 'LEVEL', -26, 0, 16, C.cream); ink(g, '+' + pts, 36, 0, 16, C.mustard); } }
+      else if (pv === 'heavy') { tag(g, 0, 0, 124, 29, C.cream); ink(g, 'TOO HEAVY', 9, 0, 14, C.apple); ink(g, '×', -50, 0, 19, C.apple); }
+      else if (pv === 'full') { tag(g, 0, 0, 62, 29, C.cream); ink(g, 'FULL', 0, 0, 15, '#6b4a3a'); }
+      else { const d = Math.abs(Rules.result(s, sel, e)); tag(g, 0, 0, 78, 29, C.cream); say(g, 'off by', -12, 1, 16, '#6b4a3a', 0, 46); ink(g, d, 26, 0, 17, '#6b4a3a'); }
+      g.restore();
+    }
+  }
+
+  function drawCards(g, s) {
+    if (G.doors >= .99) return;
+    g.save();
+    s.cards.forEach((c, i) => {
+      const v = cardV[i]; if (c.gone || v.hide > 0) return;
+      let { x, y } = v, rot = 0, scl = 1;
+      const q = clamp((G.dealT - .22 - c.row * .1) / .34, 0, 1); if (q < 1) { if (calm) g.globalAlpha = q; else { y -= (1 - backOut(q)) * 60; g.globalAlpha = clamp(q * 3, 0, 1); } }
+      if (v.shake > 0) x += Math.sin(v.shake * 50) * 5 * v.shake / .4;
+      if (press && press.drag && press.card === i) { g.globalAlpha = 1; return; }
+      if (v.fly < 1 && v.from) { const p = ease(v.fly); x = lerp(v.from.x, x, p); y = lerp(v.from.y, y, p) - Math.sin(p * Math.PI) * 40; scl = lerp(.5, 1, p); }
+      const lit = i === sel; if (i === sel) y -= 6;
+      cardPic(g, c, x, y, { wash: v.wash, glow: lit, rot, scale: scl, flip: v.flip }); g.globalAlpha = 1;
+    });
+    g.restore();
+  }
+  // things in the air: flying riders, held card, petals, words
+  function drawAir(g, s) {
+    for (const r of riders) if (r.st !== 'sit') {
+      g.save(); g.translate(r.x, r.y);
+      if (r.st !== 'out') { const p = r.p == null ? 1 : r.p; if (p < .6) { g.save(); g.globalAlpha = 1 - p / .6; g.translate(0, -24); g.scale(1 - p * .7, 1 - p * .7); cardPic(g, s.cards[r.i], 0, 0, { wash: 0 }); g.restore(); } g.globalAlpha = clamp(p * 2.5, 0, 1); }
+      if (r.fade != null) g.globalAlpha *= r.fade;
+      drawRider(g, r.w, r.rib, r.st === 'out' ? r.end > 0 : r.end < 0, r.fade != null ? .6 + .4 * r.fade : 1); g.restore();
+    }
+    if (press && press.drag && s.cards[press.card]) cardPic(g, s.cards[press.card], press.x, press.y - (press.auto ? 0 : 26 * clamp(press.hold / .1, 0, 1)), { wash: 0, glow: true, scale: 1.08, rot: clamp((press.x - 195) / 1600, -.1, .1), flip: 1 });
+    if (sel >= 0 && G.mode === 'play' && !s.clearT) drawForecast(g, s);
+    for (const p of fx) if (p.t > 0) { g.globalAlpha = clamp((p.life - p.t) * 4, 0, 1); if (p.apple) applePic(g, p.x, p.y, 8.6); else K(g, p.x, p.y, p.r, p.k, p.c); } g.globalAlpha = 1;
+    for (const p of pops) if (p.t > 0) { const k = calm ? 1 : backOut(p.t / .22) * (p.call && sel >= 0 ? 0 : 1); g.globalAlpha = clamp((1.15 - p.t) * 4, 0, 1); g.save(); g.translate(p.x, p.y - p.t * (p.call || p.y < treeY + 110 ? 4 : 16)); g.scale(k, k); if (p.y > treeY + 110) ink(g, p.txt, 0, 2.5, p.h, 'rgba(43,29,26,.5)'); ink(g, p.txt, 0, 0, p.h, p.col); g.restore(); } g.globalAlpha = 1;
+  }
+
+  function guess(s) {
+    const free = s.cards.map((c, i) => i).filter((i) => Rules.isFree(s, i)); if (!free.length) return null;
+    if (!s.d) return { i: s.sol[0] && Rules.isFree(s, s.sol[0].card) ? s.sol[0].card : free[0], end: -1 };
+    const e = s.d > 0 ? 1 : -1, n = Math.abs(s.d); if (s.seats[e].length > 3) return null;
+    const fit = free.filter((i) => s.cards[i].w <= n).sort((a, b) => s.cards[b].w - s.cards[a].w); return fit.length ? { i: fit[0], end: e } : { i: free[0], end: e };
+  }
+  function drawHint(g, s) {
+    const a = Math.min(1, hint.t * 5, (hint.ttl - hint.t) * 4), y = plankTop + 17; g.globalAlpha = clamp(a, 0, 1);
+    g.font = '700 17px ' + SANS; const w = Math.min(372, g.measureText(hint.text).width + 26); tag(g, 195, y, w, 27, C.mustard); say(g, hint.text, 195, y + 1, 17, C.ink, 0, 352); g.globalAlpha = 1;
+    if ((hint.id === 1 || hint.id === 2) && !press && sel < 0 && G.dealT > 1 && !s.clearT) {
+      const m = guess(s); if (!m) return; const v = cardXY(s.cards[m.i]), q = (G.t % 2.1) / 2.1, p = ease((q - .2) / .5), to = { x: 195 + m.end * 36, y: gy - 112 };
+      const x = lerp(v.x, to.x, p), yy = lerp(v.y, to.y, p); g.globalAlpha = clamp(Math.min(q * 8, (1 - q) * 5), 0, 1);
+      g.save(); g.globalAlpha *= .62; if (q > .2) cardPic(g, s.cards[m.i], x, yy, { wash: 0, scale: lerp(1, .6, p) }); g.restore();
+      g.save(); g.translate(x + 4, yy + 12); g.scale(q < .2 ? 1.15 - q : .95, q < .2 ? 1.15 - q : .95); g.rotate(-.25);
+      F(g, 'M-6 2C-6 -7 6 -7 6 2V20C12 16 24 20 24 28V40C24 52 16 56 8 56C0 56 -6 52 -9 46L-19 30C-22 24 -14 20 -10 26L-6 31Z', C.ink); F(g, 'M-3.5 2C-3.5 -3.5 3.5 -3.5 3.5 2V24C12 19 21 22 21 29V40C21 50 14 53 8 53C1 53 -4 50 -6.5 45L-16.5 29C-18 26 -14 24 -12 27L-3.5 37Z', C.cream); F(g, 'M-7 50H23V62H-7Z', C.blue); g.restore(); g.globalAlpha = 1;
+    }
+  }
+
+  const pauseBtns = () => { const m = (tabY + plankTop) / 2; return [{ x: 195, y: m + 14, w: 210, h: 46, id: 'go' }, { x: 118, y: m + 70, w: 144, h: 44, id: 'new' }, { x: 272, y: m + 70, w: 144, h: 44, id: 'snd' }]; };
+  function drawPause(g) {
+    if (G.doors < .6) return; const m = (tabY + plankTop) / 2; g.globalAlpha = clamp((G.doors - .6) * 3, 0, 1);
+    box(g, 34, m - 88, 322, 188, 16); g.fillStyle = THEMES[G.theme].frame; g.fill(); ink(g, 'PAUSED', 195, m - 48, 34, C.cream);
+    for (const b of pauseBtns()) { tag(g, b.x, b.y, b.w, b.h, b.id === 'go' ? C.mustard : C.cream); say(g, b.id === 'go' ? 'Carry on' : b.id === 'new' ? 'Start over' : muted ? 'Sound: off' : 'Sound: on', b.x, b.y + 1, b.id === 'go' ? 22 : 18, C.ink, 0, b.w - 16); }
+    g.globalAlpha = 1;
+  }
+  function drawOver(g, s) {
+    const q = clamp((G.overT - .45) / .35, 0, 1); if (q <= 0) return; const cy = (tabY + gy) / 2 - 6, k = calm ? 1 : lerp(.85, 1, backOut(q));
+    g.fillStyle = 'rgba(43,29,26,' + .5 * q + ')'; g.fillRect(X0, tabY - 8, X1 - X0, Hw); g.globalAlpha = q; g.save(); g.translate(195, cy); g.scale(k, k);
+    box(g, -166, -172 + 5, 332, 344, 18); g.fillStyle = 'rgba(43,29,26,.4)'; g.fill(); box(g, -166, -172, 332, 344, 18); g.fillStyle = C.cream; g.fill(); g.strokeStyle = C.barn; g.lineWidth = 2.5; box(g, -157, -163, 314, 326, 12); g.stroke();
+    for (const e of [-1, 1]) { sprig(g, e * 138, -112, e * -8, .36, C.leaf, null); K(g, e * 138, -112, 180, .2, C.barn); }
+    ink(g, 'THE TREE', 0, -128, 30, C.barn); ink(g, 'IS BARE', 0, -90, 30, C.barn);
+    ink(g, commas(s.score), 0, -34, 50, C.ink); say(g, G.newBest ? 'New best score!' : 'Best ' + commas(kit.best()), 0, 8, 19, G.newBest ? C.barn : '#6b4a3a');
+    flower(g, 0, 36, 10, C.apple, C.mustard, 6); K(g, -14, 36, -90, .4, C.leaf); K(g, 14, 36, 90, .4, C.leaf); K(g, -40, 36, -90, .3, C.leaf); K(g, 40, 36, 90, .3, C.leaf);
+    ink(g, s.yard, -76, 72, 26, C.blue); say(g, s.yard === 1 ? 'yard reached' : 'yards reached', -76, 98, 16, C.ink, 0, 130); ink(g, s.longest || '-', 76, 72, 26, C.blue); say(g, 'longest plank', 76, 98, 16, C.ink, 0, 130);
+    if (G.overT > .6) { tag(g, 0, 136, 240, 36, C.barn); say(g, 'Tap to play again', 0, 137, 21, C.cream, 0, 220); }
+    g.restore(); g.globalAlpha = 1;
+  }
+
+  // ---------- title: the shut cupboard. The name itself rides the seesaw: EVEN on one end, HOOF on
+  // the other, and four short beats play out on it. The goat works on the real tree above the doors. ----------
+  let titleDoor = null;
+  const BEATS = [
+    [3, 'Pick a card. Pick an end.', 'Only uncovered cards can go.'],
+    [2.8, 'Make both ends weigh the same', 'and the plank pays you.'],
+    [2.8, 'More animals score far more.', 'Each end has four seats.'],
+    [3.4, 'The goat eats your apples.', 'Level 3 or more to grow some.'],
+    [2.4, 'A bare tree', 'ends the run.']];
+  const LOOP = BEATS.reduce((n, b) => n + b[0], 0);
+  function beat() { let t = G.t % LOOP, i = 0; while (t >= BEATS[i][0]) t -= BEATS[i++][0]; return { i, t, all: G.t % LOOP }; }
+  function drawTitleRoom(g) {
+    if (!bg) bg = paintRoom(); g.drawImage(bg, X0, 0, X1 - X0, Hw);
+    const b = beat(), bite = 1.9, ate = (b.i === 3 && b.t > bite) || b.i === 4, n = ate ? 11 : 12;
+    for (let i = 0; i < 20; i++) apples[i] = i < n ? 1 : 0;
+    G.chew = b.i === 3 && ate ? clamp(bite + .8 - b.t, 0, .8) : 0; G.smug = b.i === 4 ? 1 : 0;
+    drawTree(g, { apples: n, goat: b.i === 3 && !ate ? b.t / bite : 0, d: 0 });
+    const best = kit.best(); if (best) { say(g, 'Best', 195, T + 13, 15, C.cream, 0, 0, 600); ink(g, commas(best), 195, T + 33, 20, C.cream); }
+    drawTitle(g);
+  }
+  function drawTitle(g) {
+    const y0 = tabY - 3, dh = Hw - y0;
+    if (!titleDoor) titleDoor = canvas(X1 - X0, dh, (q) => { const w = (X1 - X0) / 2; doorLeaf(q, w, dh, -1, C.barn, C.frame); q.save(); q.translate(w, 0); doorLeaf(q, w, dh, 1, C.barn, C.frame); q.restore(); q.fillStyle = C.frame; q.fillRect(w - 1.5, 0, 3, dh); q.fillRect(0, 0, w * 2, 3); });
+    g.drawImage(titleDoor, X0, y0, X1 - X0, dh);
+    const b = beat(), free = Hw - T - B - 724, by = tabY + 222 + free * .4, h = 58;
+    const land = 2.3, t = b.i ? 9 : b.t, back = b.i === 4 ? ease((b.t - 1.9) / .5) : 0, a0 = -5.5 * DEG;
+    const since = b.i ? 9 : t - land, lv = since > 0 && back < .5, wob = calm ? 0 : Math.exp(-6 * since) * Math.cos(11 * since);
+    const ang = since > 0 ? a0 * Math.max(wob, back) : a0;
+    dot(g, 195, by - 40, 150, C.sun); for (let a = -84; a <= 84; a += 12) K(g, 195 + Math.sin(a * DEG) * 160, by - 40 - Math.cos(a * DEG) * 160, a, .19, C.mustard);
+    g.fillStyle = C.spruce; g.beginPath(); g.moveTo(24, by + 74); g.quadraticCurveTo(195, by + 48, 366, by + 74); g.closePath(); g.fill();
+    drawPivot(g, by, C.blue); g.save(); g.translate(195, by); g.rotate(ang); drawPlank(g, () => 0);
+    // the name, standing on the plank
+    for (const [word, cx] of [['EVEN', -90], ['HOOF', 84]]) {
+      let x = cx - inkWidth(word, h) / 2; const y = -10 - h / 2;
+      for (const ch of word) { const w = GLYPH[ch][0] * h / 100; ink(g, ch, x, y + 3, h, C.frame, -1); ink(g, ch, x, y, h, C.cream, -1); if (ch === 'O') flower(g, x + w / 2, y, 11.5, C.mustard, C.cream, 6, calm ? 0 : G.t * 20); x += w + GAP * h / 100; }
+    }
+    // the animals stand on the letters, each with its weight
+    const rider = (w, x, k, flip) => { const jump = lv && !calm ? Math.abs(Math.sin(clamp((since - .05 - Math.abs(x) / 900) / .5, 0, 1) * Math.PI * 2)) * 7 : 0; g.save(); g.translate(x, -11 - h - jump); drawRider(g, w, false, flip, k); g.restore(); box(g, x - 10, -h - 21, 20, 21, 6); g.fillStyle = C.mustard; g.fill(); ink(g, w, x, -h - 10.5, 14.5, C.ink); };
+    rider(7, -90, 1.6, true); rider(4, 40, 1.4, false); rider(2, 94, 1.3, false); if (since > 0 && back < 1) { g.globalAlpha = 1 - back; rider(1, 145, 1.25, false); g.globalAlpha = 1; }
+    if (lv) for (let i = 0; i < 24; i++) { const x = (i - 11.5) * 14.6, q = since - Math.abs(x) / 700, k = backOut(q / .3) * (1 - back * 2); if (q > 0 && k > 0) K(g, x, 11, 180 + (i % 2 ? 24 : -24), .2 * k, [C.leaf, C.cream, C.pink][i % 3]); }
+    g.restore();
+    const wy = by - 163;                                   // where the words go
+    if (since <= 0) {
+      const p = clamp((t - (land - .4)) / .4, 0, 1), e = ease(p), sx = 340, sy = by - 146, tx = 195 + 145, ty = by - 11 - h - 14;
+      tag(g, 250, wy + 6, 92, 31, C.cream, true); say(g, 'needs', 237, wy + 7, 20, C.ink, 0, 58); ink(g, '1', 282, wy + 6, 21, C.apple);
+      if (p < .5) cardPic(g, { w: 1, up: true }, sx, sy + (calm ? 0 : Math.sin(G.t * 3) * 3), { wash: 0, scale: 1.1 - p, rot: .06 });
+      if (p > 0) { g.save(); g.translate(lerp(sx, tx, e), lerp(sy + 24, ty, e) - Math.sin(p * 3.14) * 14); drawRider(g, 1, false, false, 1.25); g.restore(); }
+    } else if (b.i < 3) { const word = b.i < 2 ? 'LEVEL!' : '+160', k = calm ? 1 : backOut((b.i === 2 ? b.t : since) / .3); g.save(); g.translate(195, wy); g.scale(k, k); ink(g, word, 0, 2.5, 34, C.frame); ink(g, word, 0, 0, 34, b.i < 2 ? C.cream : C.mustard); g.restore(); }
+    // one thought at a time
+    const cy = by + 112 + free * .1, a = calm ? 1 : clamp(Math.min(b.t * 5, (BEATS[b.i][0] - b.t) * 5), 0, 1);
+    g.fillStyle = C.frame; box(g, 22, cy - 32, 346, 64, 14); g.fill(); g.globalAlpha = a; say(g, BEATS[b.i][1], 195, cy - 11, 21, C.cream, 0, 322); say(g, BEATS[b.i][2], 195, cy + 14, 18, C.mustard, 0, 322); g.globalAlpha = 1;
+    // the latch
+    const ly = (cy + 32 + Hw - B - 12) / 2, r = 50 + (calm ? 0 : Math.sin(G.t * 3.5) * 1.5);
+    for (let i = 0; i < 16; i++) K(g, 195 + Math.sin(i * 22.5 * DEG) * (r - 3), ly - Math.cos(i * 22.5 * DEG) * (r - 3), i * 22.5, .3, i % 2 ? C.leaf : C.pink);
+    dot(g, 195, ly + 3, r, C.frame); dot(g, 195, ly, r, C.mustard); g.strokeStyle = C.barn; g.lineWidth = 2; g.beginPath(); g.arc(195, ly, r - 6, 0, 7); g.stroke();
+    ink(g, 'TAP TO', 195, ly - 13, 16, C.ink); ink(g, 'OPEN', 195, ly + 12, 23, C.ink);
+  }
+
+  function draw() {
+    const g = ctx; g.setTransform(S(), 0, 0, S(), ox * dpr, 0);
+    if (G.mode === 'title') { drawTitleRoom(g); return; }
+    drawGame(g);
+    if (G.titleOpen >= 0 && titleCv) { const o = 1 - ease(G.titleOpen); g.save(); if (calm) { g.globalAlpha = o; g.drawImage(titleCv, X0, tabY - 3, X1 - X0, Hw - tabY + 3); } else swing(g, titleCv, X0, tabY - 3, X1 - X0, Hw - tabY + 3, o); g.restore(); }
+  }
+
+  // ==================================================================================
+  // TOUCH
+  // ==================================================================================
+  const near = (x, y, b) => Math.abs(x - b.x) <= b.w / 2 + 4 && Math.abs(y - b.y) <= b.h / 2 + 4;
+  function nearestFree(x, y) {
+    let best = -1, bd = 70; G.st.cards.forEach((c, i) => { if (!Rules.isFree(G.st, i) || cardV[i].hide > 0) return; const p = cardXY(c), d = Math.hypot(Math.max(0, Math.abs(x - p.x) - CW / 2), Math.max(0, Math.abs(y - p.y) - CH / 2)) + Math.hypot(x - p.x, y - p.y) * .001; if (d < bd) { bd = d; best = i; } }); return best;
+  }
+  function send(i, end, x, y) { if (x != null) { cardV[i].x = x; cardV[i].y = y; } sel = -1; press = null; act({ type: 'play', card: i, end }); }
+  function pause() { if (G.mode === 'play') { G.mode = 'paused'; G.ask = 0; press = null; sel = -1; } }
+  function resume() { G.mode = 'play'; G.doorTo = 0; }
+  function down(e) {
+    e.preventDefault(); if (e.button) return; const x = (e.clientX - ox) / sc, y = e.clientY / sc;
+    if (G.mode === 'title') { titleCv = canvas(X1 - X0, Hw - tabY + 3, (q) => { q.translate(-X0, 3 - tabY); drawTitle(q); }); G.titleOpen = 0; start(); titleDoor = null; return; }
+    if (G.mode === 'over') { if (G.overT > .6) start(); return; }
+    if (G.mode === 'paused') { const b = pauseBtns().find((q) => near(x, y, q)); if (b && b.id === 'snd') { muted = !muted; kit.set('mute', muted); snd(440, .1, 'triangle', .06); } else if (b && b.id === 'new') start(); else resume(); return; }
+    if (G.demo || press) return;
+    const p = pauseXY(); if (Math.hypot(x - p.x, y - p.y) < 27) { pause(); return; }
+    if (y < tabY - 4) { if (y > treeY - 2) press = { tree: true, id: e.pointerId }; return; }
+    if (Math.hypot(x - 34, y - gy - 35) < 28) { if (G.st.last) { sel = -1; act({ type: 'undo' }); } return; }
+    if (G.st.clearT > 0 || G.doors > .6) return;
+    if (y > plankTop) { if (sel >= 0) send(sel, x < 195 ? -1 : 1); else { plankNudge = .5; } return; }
+    const i = nearestFree(x, y); if (i < 0) { sel = -1; return; }
+    if (sel !== i) snd(520, .03, 'triangle', .03); sel = i; press = { card: i, sx: x, sy: y, x, y, hold: 0, drag: false, id: e.pointerId };
+  }
+  function move(e) { if (!press || press.auto || press.id !== e.pointerId || press.tree) return; press.x = (e.clientX - ox) / sc; press.y = e.clientY / sc; if (!press.drag && Math.hypot(press.x - press.sx, press.y - press.sy) > 8) press.drag = true; }
+  function up(e) {
+    if (!press || press.auto || press.id !== e.pointerId) return; const p = press; press = null; if (G.mode !== 'play') return;
+    if (p.tree) { const y = e.clientY / sc; if (y > treeY - 2 && y < tabY) tapTree(); return; }
+    if (!p.drag || !Rules.isFree(G.st, p.card)) return;
+    const end = dropEnd(p); if (end) send(p.card, end, p.x, p.y - 26); else { const v = cardV[p.card]; v.from = { x: p.x, y: p.y - 26 }; v.fly = .5; }
+  }
+  cv.addEventListener('pointerdown', down); window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', () => { if (press && !press.auto) press = null; });
+  kit.onPause(pause);
+
+  // ---------- go ----------
+  ctx = kit.fitCanvas(cv, (s) => { layout(s); titleDoor = null; });
+  let prev = performance.now();
+  function frame(now) { const dt = Math.min(.05, Math.max(0, (now - prev) / 1000)); prev = now; requestAnimationFrame(frame); advance(dt); draw(); }
+  requestAnimationFrame(frame);
+
+  // used by scripts/playtest.mjs, scripts/shoot.mjs and the rule tests
+  window.__game = { state: () => ({ mode: G.mode, score: G.st ? G.st.score : 0, yard: G.st ? G.st.yard : 0, apples: G.st ? G.st.apples : 0, newBest: G.newBest }), demo, rules: Rules, run: () => G.st, where: (i) => { const p = cardXY(G.st.cards[i]); return { x: p.x * sc + ox, y: p.y * sc }; }, sim: (sec) => { for (let t = 0; t < sec; t += 1 / 60) advance(1 / 60); return G.mode; } };
+})();
+</script>
+</body>
+</html>

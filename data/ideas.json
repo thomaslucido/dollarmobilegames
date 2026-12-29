@@ -208,5 +208,15 @@
     "slug": "pitchposy",
     "status": "built",
     "why": "QA PASS first round (validate OK, playtest PASS ~61fps). Lob aiming is a new verb for the studio, and placing the peak instead of pulling back keeps it clear of Bank Shot. Celadon and cobalt porcelain is a new look. Designer dropped the names Lumpington, Wontoss and Lobbelia as too close to existing games. Orchestrator moved the teaching finger to match the real touch offset."
+  },
+  {
+    "date": "2026-12-28",
+    "trend": "card solitaire with a twist",
+    "evidence": "Medium-low: scout 2026-12-28 trend #2, two solitaire titles in Apple's 2026 annual US top free list and in the single 2026-12-03 snapshot; no movement measurable.",
+    "concept": "A solitaire tableau where every card is a farm animal weighing 1 to 9. Send uncovered cards to either end of a seesaw; it clears only when both ends weigh the same, and longer balanced planks pay far more. A goat eats the apples that are both clock and penalty. Every deal is built from a recorded solution.",
+    "name": "Evenhoof",
+    "slug": "evenhoof",
+    "status": "built",
+    "why": "First card game and first balancing game in the studio; painted folk-cupboard look is new. QA found one blocking bug (best score lost on Start over), fixed in round 1; re-QA found only minor bugs, fixed by the orchestrator and checked with 3 playtests plus normal and reduced-motion screenshots. Designer dropped the name Teeterstead as too close to existing apps."
   }
 ]

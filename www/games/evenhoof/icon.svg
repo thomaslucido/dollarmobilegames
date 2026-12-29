@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <path id="c" d="M0 0C10 -16 12 -40 0 -58C-14 -40 -12 -14 0 0Z"/>
+  </defs>
+  <rect width="512" height="512" fill="#a4332a"/>
+  <!-- painted sun disc -->
+  <circle cx="256" cy="262" r="192" fill="#bb4a36"/>
+  <g fill="#e6ab3c"><circle cx="113" cy="103" r="6"/><circle cx="156" cy="73" r="6"/><circle cx="204" cy="54" r="6"/><circle cx="256" cy="48" r="6"/><circle cx="308" cy="54" r="6"/><circle cx="356" cy="73" r="6"/><circle cx="399" cy="103" r="6"/></g>
+  <!-- meadow -->
+  <path d="M0 436C120 410 392 410 512 436V512H0Z" fill="#1f4d43"/>
+  <g fill="#3f7a5f">
+    <use href="#c" transform="translate(66 484) rotate(-24)"/>
+    <use href="#c" transform="translate(76 486) rotate(20) scale(.8)"/>
+    <use href="#c" transform="translate(446 484) rotate(24)"/>
+    <use href="#c" transform="translate(436 486) rotate(-20) scale(.8)"/>
+  </g>
+  <!-- pivot -->
+  <path d="M256 336L322 470H190Z" fill="#2f5d86"/>
+  <g transform="translate(256 432)" fill="#f6ead0">
+    <circle r="9" cy="-6" fill="#e6ab3c"/>
+    <use href="#c" transform="translate(0 -20) scale(.62)"/>
+    <use href="#c" transform="translate(13 0) rotate(105) scale(.5)"/>
+    <use href="#c" transform="translate(-13 0) rotate(-105) scale(.5)"/>
+  </g>
+  <g transform="rotate(-6 256 336)">
+    <!-- pig -->
+    <g>
+      <path d="M78 262L84 326H110L112 280ZM118 276L120 326H146L148 276ZM172 276L174 326H200L206 262Z" fill="#d97f75"/>
+      <path d="M74 326H112V312H82ZM118 326H148V312H119ZM172 326H202V312H173Z" fill="#2b1d1a"/>
+      <path d="M232 222C240 204 256 214 246 226C240 234 232 230 236 222" fill="none" stroke="#f2a79b" stroke-width="8" stroke-linecap="round"/>
+      <ellipse cx="148" cy="226" rx="92" ry="68" fill="#f2a79b"/>
+      <ellipse cx="78" cy="212" rx="50" ry="47" fill="#f2a79b"/>
+      <path d="M70 176C58 150 66 134 74 130C92 138 104 156 102 178Z" fill="#d97f75"/>
+      <rect x="18" y="204" width="34" height="42" rx="15" fill="#d97f75"/>
+      <circle cx="29" cy="220" r="4.500" fill="#2b1d1a"/><circle cx="29" cy="233" r="4.500" fill="#2b1d1a"/>
+      <circle cx="66" cy="202" r="8" fill="#2b1d1a"/>
+      <!-- saddle flower -->
+      <g transform="translate(166 226)">
+        <g fill="#a4332a">
+          <use href="#c" transform="translate(0 -10) scale(.72)"/>
+          <use href="#c" transform="translate(9 -4) rotate(62) scale(.72)"/>
+          <use href="#c" transform="translate(-9 -4) rotate(-62) scale(.72)"/>
+        </g>
+        <g fill="#1f4d43">
+          <use href="#c" transform="translate(6 8) rotate(128) scale(.66)"/>
+          <use href="#c" transform="translate(-6 8) rotate(-128) scale(.66)"/>
+        </g>
+        <circle r="12" fill="#e6ab3c"/>
+      </g>
+    </g>
+    <!-- goose -->
+    <g>
+      <path d="M326 288V326M346 288V326" stroke="#e6ab3c" stroke-width="9"/>
+      <path d="M286 246C300 200 320 232 352 226C378 220 366 180 362 158C356 122 404 112 412 144C418 186 414 294 336 300C306 300 288 280 286 246Z" fill="#f6ead0"/>
+      <path d="M408 138L442 152L409 162Z" fill="#e6ab3c"/>
+      <circle cx="390" cy="142" r="7" fill="#2b1d1a"/>
+      <path d="M362 176C378 184 398 184 414 176L414 192C398 200 380 200 365 192Z" fill="#2f5d86"/>
+      <g fill="#2f5d86" transform="translate(372 260)">
+        <use href="#c" transform="rotate(-78)"/>
+        <use href="#c" transform="translate(-4 12) rotate(-96) scale(.8)"/>
+        <use href="#c" transform="translate(2 -12) rotate(-58) scale(.7)"/>
+      </g>
+    </g>
+    <!-- hen -->
+    <g>
+      <path d="M440 298V326M456 298V326" stroke="#f6ead0" stroke-width="7"/>
+      <path d="M404 238C412 262 430 262 446 252C450 226 484 222 488 250C492 286 474 308 444 308C414 306 400 278 404 238Z" fill="#e6ab3c"/>
+      <path d="M452 236C446 218 460 216 463 226C466 212 480 214 478 226C488 220 494 232 486 240Z" fill="#f2a79b"/>
+      <path d="M486 248L506 256L486 264Z" fill="#f6ead0"/>
+      <circle cx="472" cy="248" r="5.500" fill="#2b1d1a"/>
+      <use href="#c" transform="translate(462 284) rotate(-76) scale(.75)" fill="#1f4d43"/>
+    </g>
+    <!-- plank -->
+    <rect x="14" y="324" width="484" height="30" rx="9" fill="#e6ab3c"/>
+    <path d="M30 339H482" stroke="#a4332a" stroke-width="6" stroke-dasharray="2 20" stroke-linecap="round"/>
+    <circle cx="256" cy="339" r="17" fill="#f6ead0"/><circle cx="256" cy="339" r="7" fill="#2f5d86"/>
+  </g>
+</svg>

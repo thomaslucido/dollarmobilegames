@@ -220,5 +220,15 @@
     "added": "2026-12-26",
     "accent": "#6fa392",
     "status": "built"
+  },
+  {
+    "slug": "evenhoof",
+    "name": "Evenhoof",
+    "tagline": "Pick a card. Pick a side. Level the plank.",
+    "genre": "seesaw-balance card solitaire",
+    "bundleId": "com.thomaslucido.evenhoof",
+    "added": "2026-12-28",
+    "accent": "#a4332a",
+    "status": "built"
   }
 ]
